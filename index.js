@@ -8,7 +8,7 @@ const app = express();
 app.use(express.json({ limit: '6mb' }));
 
 // ==================== CONFIGURATION ====================
-const DATABASE_URL = process.env.FIREBASE_DATABASE_URL || 'https://postautomation-962e1-default-rtdb.firebaseio.com';
+const DATABASE_URL = process.env.FIREBASE_DATABASE_URL || 'https://postautomation-6fdf7-default-rtdb.firebaseio.com';
 const APP_SECRET = process.env.APP_SECRET || crypto.randomBytes(32).toString('hex');
 const DEFAULT_TZ = 'Asia/Kathmandu';
 const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
@@ -1240,13 +1240,13 @@ th{font-size:12px;text-transform:uppercase;color:var(--muted)}
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script>
 const FB_CFG = {
-  apiKey: "AIzaSyAxqUyF6nfF_mENUXuJzvMRhgqItmWOm2A",
-  authDomain: "postautomation-962e1.firebaseapp.com",
-  databaseURL: "https://postautomation-962e1-default-rtdb.firebaseio.com",
-  projectId: "postautomation-962e1",
-  storageBucket: "postautomation-962e1.firebasestorage.app",
-  messagingSenderId: "571487250262",
-  appId: "1:571487250262:web:1868e4a7b0c4ade9e858f7"
+  apiKey: "AIzaSyDI2Dx3QHjYIAX7JB8MaCKEYUTfidfthpg",
+  authDomain: "postautomation-6fdf7.firebaseapp.com",
+  databaseURL: "https://postautomation-6fdf7-default-rtdb.firebaseio.com",
+  projectId: "postautomation-6fdf7",
+  storageBucket: "postautomation-6fdf7.firebasestorage.app",
+  messagingSenderId: "987124250289",
+  appId: "1:987124250289:web:31dab166409f4d4c901490"
 };
 firebase.initializeApp(FB_CFG);
 const auth = firebase.auth();
