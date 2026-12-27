@@ -15,6 +15,8 @@ const {
   testWordPressSite,
   publishWordPressPost,
   publishBloggerPost,
+  fetchGoogleBloggerBlogs,
+  generateSeoBlogArticle,
 } = require('./lib/studios-api');
 
 const app = express();
@@ -421,6 +423,94 @@ async function runAutoJob(uid, jid, j, baseUrl = '') {
   const { dayKey } = getUserTimeParts((await loadCol(uid, 'profile')).tz);
   const kind = j.kind || 'ai';
 
+  if (kind === 'blog_auto') {
+    if (!keys.length) {
+      await addNotif(uid, `Blogger automation paused (${j.name || 'Blog'})`, 'Add a Gemini key in Gemini page first.');
+      return { ok: false, err: 'No Gemini API keys saved.' };
+    }
+    const g = await generateSeoBlogArticle(
+      keys,
+      {
+        category: j.category || 'Technology & AI',
+        customPrompt: j.customPrompt || '',
+        language: j.lang || 'English',
+        words: Number(j.words || 1200),
+        includePictures: j.pic !== false,
+        includeLinks: j.includeLinks !== false,
+        recentTitles: Array.isArray(j.seen) ? j.seen : [],
+      },
+      { dec, isSafePublicUrl, fetchWithTimeout, discoverGeminiModels, GEMINI_MODELS }
+    );
+    if (!g.ok) {
+      await addNotif(uid, `Blog writer error in "${j.name || 'Blogger'}"`, g.err);
+      return { ok: false, err: g.err };
+    }
+    const art = g.article;
+    const imgUrl = j.pic !== false && art.imagePrompt ? aiImageUrl(art.imagePrompt) : '';
+    const postHtml = (imgUrl ? `<p><img src="${imgUrl}" alt="${art.title.replace(/"/g, '&quot;')}" style="max-width:100%;border-radius:12px"/></p>\n` : '') + art.html;
+    let pub = { ok: false, err: 'Blog not found', link: '' };
+    let blogName = j.blogName || 'Blog';
+
+    if (j.blogKind === 'wordpress') {
+      const wpSite = (await loadCol(uid, 'wpSites'))[j.blogKey];
+      if (!wpSite) {
+        await rtdb().ref(`users/${uid}/blogPosts`).push({ ts: Math.floor(Date.now() / 1000), blogKey: j.blogKey || '', blogName, blogKind: 'wordpress', category: j.category || 'Custom', title: art.title, link: '', ok: false, err: 'WordPress site removed' });
+        return { ok: false, err: 'WordPress site no longer connected.' };
+      }
+      blogName = wpSite.name || wpSite.url;
+      pub = await publishWordPressPost(
+        { url: wpSite.url, username: wpSite.username, appPassword: dec(wpSite.passEnc) },
+        { title: art.title, html: art.html, excerpt: art.metaDescription, imageUrl: imgUrl, status: 'publish' },
+        fetchWithTimeout
+      );
+    } else {
+      const bBlog = (await loadCol(uid, 'bloggerBlogs'))[j.blogKey];
+      const tok = bBlog ? dec(bBlog.tokEnc) : '';
+      blogName = (bBlog && bBlog.name) || blogName;
+      if (!bBlog || !tok) {
+        if (bBlog) await rtdb().ref(`users/${uid}/bloggerBlogs/${j.blogKey}`).update({ status: 'PAUSED', lastErr: 'Google paused new posts — press Connect Blogger to refresh access.' });
+        await rtdb().ref(`users/${uid}/blogPosts`).push({ ts: Math.floor(Date.now() / 1000), blogKey: j.blogKey || '', blogName, blogKind: 'blogger', category: j.category || 'Custom', title: art.title, link: '', ok: false, err: 'Google paused new posts — reconnect Blogger' });
+        return { ok: false, err: 'Google paused new posts — reconnect Blogger.' };
+      }
+      pub = await publishBloggerPost(
+        { blogId: bBlog.blogId || j.blogKey, token: tok },
+        { title: art.title, html: postHtml, labels: art.tags || [], isDraft: false },
+        fetchWithTimeout
+      );
+      if (!pub.ok && /401|403|unauth|credential|token|expired|invalid|permission/i.test(String(pub.err || ''))) {
+        await rtdb().ref(`users/${uid}/bloggerBlogs/${j.blogKey}`).update({ status: 'PAUSED', lastErr: 'Google paused new posts — press Connect Blogger to reconnect.' });
+      } else if (pub.ok) {
+        await rtdb().ref(`users/${uid}/bloggerBlogs/${j.blogKey}`).update({ status: 'LIVE', lastErr: '', postsCount: Number(bBlog.postsCount || 0) + 1 });
+      }
+    }
+
+    await rtdb().ref(`users/${uid}/blogPosts`).push({
+      ts: Math.floor(Date.now() / 1000),
+      blogKey: j.blogKey || '',
+      blogName,
+      blogKind: j.blogKind || 'blogger',
+      category: j.customPrompt ? 'Custom prompt' : (j.category || 'General'),
+      title: art.title,
+      link: pub.link || '',
+      ok: Boolean(pub.ok),
+      err: pub.ok ? '' : (pub.err || 'Publish error'),
+    });
+
+    if (!pub.ok) {
+      await addNotif(uid, `Blog post failed on ${blogName}`, pub.err || 'Publish error');
+      return { ok: false, err: pub.err };
+    }
+
+    const shareIds = Array.isArray(j.accounts) && j.accounts.length ? j.accounts : (Array.isArray(j.shareAccounts) ? j.shareAccounts : []);
+    if (shareIds.length) {
+      const shareTxt = `${art.socialPost || art.title}${pub.link ? `\n\n${pub.link}` : ''}`;
+      await postAll(uid, shareIds, shareTxt, imgUrl, applyBrand, pub.link || '', baseUrl, { style: jobStyle && jobStyle !== 'none' ? jobStyle : (brand.style || 'news_card'), badge: (j.category || 'BLOG').toUpperCase().slice(0, 14), headline: art.title });
+    }
+    const seen = Array.isArray(j.seen) ? [...j.seen, art.title].slice(-25) : [art.title];
+    await rtdb().ref(`users/${uid}/jobs/${jid}`).update({ last: Math.floor(Date.now() / 1000), dayKey, n: (j.dayKey === dayKey ? (j.n || 0) : 0) + 1, seen });
+    return { ok: true, msg: `Published article "${strCut(art.title, 65)}" to ${blogName}` };
+  }
+
   if (kind === 'news') {
     const cats = (j.cats || ['world']).filter((c) => NEWS_CATEGORIES[c]);
     if (!cats.length) cats.push('world');
@@ -566,7 +656,7 @@ app.post('/api/app', async (req, res) => {
 
     if (action === 'bootstrap') {
       await rtdb().ref(`users/${uid}/profile`).update({ email: decoded.email || '', name: decoded.name || '', last: Math.floor(Date.now() / 1000) });
-      const [accounts, jobs, geminiRaw, posts, queue, notifications, branding, profile, wpRaw, commSnap] = await Promise.all([
+      const [accounts, jobs, geminiRaw, posts, queue, notifications, branding, profile, wpRaw, bloggerRaw, blogPosts, commSnap] = await Promise.all([
         loadCol(uid, 'accounts'),
         loadCol(uid, 'jobs'),
         loadCol(uid, 'gemini'),
@@ -576,14 +666,29 @@ app.post('/api/app', async (req, res) => {
         loadBrand(uid),
         loadCol(uid, 'profile'),
         loadCol(uid, 'wpSites'),
+        loadCol(uid, 'bloggerBlogs'),
+        loadCol(uid, 'blogPosts'),
         rtdb().ref('community/posts').get(),
       ]);
-      const gemini = {}, safeAcc = {}, wpSites = {};
+      const gemini = {}, safeAcc = {}, wpSites = {}, bloggerBlogs = {};
       for (const [k, v] of Object.entries(geminiRaw)) { const raw = dec(v); gemini[k] = raw ? `${raw.slice(0, 5)}••••${raw.slice(-4)}` : 'Key'; }
       for (const [k, a] of Object.entries(accounts)) safeAcc[k] = { type: a.type, name: a.name, avatar: a.avatar || '', lastOk: a.lastOk !== false, lastErr: a.lastErr || '' };
       for (const [k, s] of Object.entries(wpRaw)) wpSites[k] = { url: s.url, name: s.name || s.url, username: s.username || '' };
+      for (const [k, b] of Object.entries(bloggerRaw)) {
+        bloggerBlogs[k] = {
+          blogId: b.blogId || k,
+          name: b.name || 'Untitled Blog',
+          url: b.url || '',
+          postsCount: Number(b.postsCount || 0),
+          email: b.email || decoded.email || '',
+          status: b.status || 'LIVE',
+          lastErr: b.lastErr || '',
+          connectedAt: b.connectedAt || 0,
+          hasToken: Boolean(b.tokEnc),
+        };
+      }
       const community = commSnap.exists() ? (commSnap.val() || {}) : {};
-      return res.json({ ok: true, uid, email: decoded.email || '', name: decoded.name || '', tz: profile.tz || DEFAULT_TZ, accounts: safeAcc, jobs, gemini, posts, queue, notifications, branding, wpSites, community, categories: NEWS_CATEGORIES, brandStyles: BRAND_STYLES });
+      return res.json({ ok: true, uid, email: decoded.email || '', name: decoded.name || '', tz: profile.tz || DEFAULT_TZ, accounts: safeAcc, jobs, gemini, posts, queue, notifications, branding, wpSites, bloggerBlogs, blogPosts, community, categories: NEWS_CATEGORIES, brandStyles: BRAND_STYLES });
     }
     if (action === 'upload_media') {
       const m = String(body.dataUrl || '').match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,(.+)$/i);
@@ -629,7 +734,7 @@ app.post('/api/app', async (req, res) => {
       return res.json(check);
     }
     if (action === 'delete_item') {
-      if (!['gemini', 'accounts', 'jobs', 'queue', 'notifications', 'wpSites', 'posts'].includes(body.col) || !/^[-\w]+$/.test(String(body.id || ''))) return res.status(400).json({ ok: false, err: 'Invalid target' });
+      if (!['gemini', 'accounts', 'jobs', 'queue', 'notifications', 'wpSites', 'posts', 'bloggerBlogs', 'blogPosts'].includes(body.col) || !/^[-\w]+$/.test(String(body.id || ''))) return res.status(400).json({ ok: false, err: 'Invalid target' });
       await rtdb().ref(`users/${uid}/${body.col}/${body.id}`).remove();
       return res.json({ ok: true, msg: 'Removed.' });
     }
@@ -643,9 +748,10 @@ app.post('/api/app', async (req, res) => {
     }
     if (action === 'create_job') {
       const job = body.job || {};
-      if (!Array.isArray(job.accounts) || !job.accounts.length) return res.status(400).json({ ok: false, err: 'Pick at least one account.' });
+      if (job.kind !== 'blog_auto' && (!Array.isArray(job.accounts) || !job.accounts.length)) return res.status(400).json({ ok: false, err: 'Pick at least one account.' });
+      if (job.kind === 'blog_auto' && !job.blogKey) return res.status(400).json({ ok: false, err: 'Select a connected Blogger or WordPress blog first.' });
       await rtdb().ref(`users/${uid}/jobs`).push({ ...job, active: true, seen: [], catIdx: 0 });
-      return res.json({ ok: true, msg: '24/7 Auto post started!' });
+      return res.json({ ok: true, msg: job.kind === 'blog_auto' ? '24/7 Blog automation started!' : '24/7 Auto post started!' });
     }
     if (action === 'publish_post') {
       let finalText = (body.text || '').trim(), finalImg = (body.img || '').trim();
@@ -670,7 +776,7 @@ app.post('/api/app', async (req, res) => {
     }
     if (action === 'retry_post') {
       const posts = await loadCol(uid, 'posts');
-      const p = posts[body.postId];
+      const p = posts[body.postId || body.id];
       if (!p) return res.status(404).json({ ok: false, err: 'Post not found' });
       const accs = await loadCol(uid, 'accounts');
       let targetAccId = p.accId && accs[p.accId] ? p.accId : '';
@@ -788,6 +894,138 @@ Return ONLY JSON: {"posts":[{"platform":"Facebook / LinkedIn","text":"..."},{"pl
     }
     if (action === 'blogger_publish') {
       return res.json(await publishBloggerPost({ blogId: body.blogId, token: body.token }, body.post || {}, fetchWithTimeout));
+    }
+    if (action === 'blogger_sync') {
+      const tok = String(body.accessToken || '').trim();
+      if (!tok) return res.status(400).json({ ok: false, err: 'Google Blogger access token is required.' });
+      const r = await fetchGoogleBloggerBlogs(tok, fetchWithTimeout);
+      if (!r.ok) return res.json(r);
+      const email = r.email || body.email || decoded.email || '';
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const b of r.blogs) {
+        await rtdb().ref(`users/${uid}/bloggerBlogs/${b.blogId}`).set({
+          blogId: b.blogId,
+          name: b.name,
+          url: b.url,
+          postsCount: b.postsCount,
+          email,
+          status: b.status || 'LIVE',
+          lastErr: '',
+          tokEnc: enc(tok),
+          connectedAt: nowSec,
+        });
+      }
+      return res.json({
+        ok: true,
+        count: r.blogs.length,
+        email,
+        blogs: r.blogs,
+        msg: r.blogs.length ? `Synced ${r.blogs.length} Blogger blog(s) from ${email || 'Google'}!` : 'No Blogger blogs found on this Google account yet.',
+      });
+    }
+    if (action === 'blogger_connect_manual') {
+      const rawInput = String(body.urlOrId || '').trim();
+      const tok = String(body.token || '').trim();
+      if (!rawInput || !tok) return res.status(400).json({ ok: false, err: 'Enter your Blog ID or URL and Google OAuth access token.' });
+      const endpoint = /^https?:\/\//i.test(rawInput)
+        ? `https://www.googleapis.com/blogger/v3/blogs/byurl?url=${encodeURIComponent(rawInput)}`
+        : `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(rawInput)}`;
+      const resBlog = await fetchWithTimeout(endpoint, { headers: { Authorization: `Bearer ${tok}` } }, 12000);
+      const b = await resBlog.json();
+      if (!resBlog.ok || !b.id) {
+        return res.json({ ok: false, err: b?.error?.message || `Blogger API HTTP ${resBlog.status}` });
+      }
+      const blogId = String(b.id);
+      await rtdb().ref(`users/${uid}/bloggerBlogs/${blogId}`).set({
+        blogId,
+        name: String(b.name || 'Blogger Blog'),
+        url: String(b.url || rawInput),
+        postsCount: Number(b.posts?.totalItems || 0),
+        email: decoded.email || '',
+        status: String(b.status || 'LIVE'),
+        lastErr: '',
+        tokEnc: enc(tok),
+        connectedAt: Math.floor(Date.now() / 1000),
+      });
+      return res.json({ ok: true, msg: `Connected "${b.name || blogId}"!` });
+    }
+    if (action === 'blogger_publish_article') {
+      const keys = Object.values(await loadCol(uid, 'gemini'));
+      if (!keys.length) return res.status(400).json({ ok: false, err: 'Add a Gemini API key first in the Gemini page.' });
+      const g = await generateSeoBlogArticle(
+        keys,
+        {
+          category: body.category || '',
+          customPrompt: body.customPrompt || '',
+          language: body.language || 'English',
+          words: Number(body.words || 1200),
+          includePictures: body.includePictures !== false,
+          includeLinks: body.includeLinks !== false,
+        },
+        studioDeps
+      );
+      if (!g.ok) return res.json(g);
+      const art = g.article;
+      const imgUrl = body.includePictures !== false && art.imagePrompt ? aiImageUrl(art.imagePrompt) : '';
+      const postHtml = (imgUrl ? `<p><img src="${imgUrl}" alt="${art.title.replace(/"/g, '&quot;')}" style="max-width:100%;border-radius:12px"/></p>\n` : '') + art.html;
+
+      let pub = { ok: false, err: 'Select a blog first', link: '' };
+      let blogName = 'Blog';
+      const blogKey = String(body.blogKey || '').trim();
+      const blogKind = body.blogKind === 'wordpress' ? 'wordpress' : 'blogger';
+
+      if (blogKind === 'wordpress') {
+        const site = (await loadCol(uid, 'wpSites'))[blogKey];
+        if (!site) return res.status(404).json({ ok: false, err: 'WordPress site not found' });
+        blogName = site.name || site.url;
+        pub = await publishWordPressPost(
+          { url: site.url, username: site.username, appPassword: dec(site.passEnc) },
+          { title: art.title, html: art.html, excerpt: art.metaDescription, imageUrl: imgUrl, status: body.status === 'draft' ? 'draft' : 'publish' },
+          fetchWithTimeout
+        );
+      } else {
+        const bBlog = (await loadCol(uid, 'bloggerBlogs'))[blogKey];
+        if (!bBlog) return res.status(404).json({ ok: false, err: 'Blogger blog not found. Press Connect Blogger first.' });
+        blogName = bBlog.name || bBlog.url;
+        const tok = String(body.bloggerAccessToken || '').trim() || dec(bBlog.tokEnc);
+        if (body.bloggerAccessToken) await rtdb().ref(`users/${uid}/bloggerBlogs/${blogKey}`).update({ tokEnc: enc(tok) });
+        pub = await publishBloggerPost(
+          { blogId: bBlog.blogId || blogKey, token: tok },
+          { title: art.title, html: postHtml, labels: art.tags || [], isDraft: body.status === 'draft' },
+          fetchWithTimeout
+        );
+        if (!pub.ok && /401|403|unauth|credential|token|expired|invalid|permission/i.test(String(pub.err || ''))) {
+          await rtdb().ref(`users/${uid}/bloggerBlogs/${blogKey}`).update({ status: 'PAUSED', lastErr: 'Google paused new posts — press Connect Blogger to reconnect.' });
+        } else if (pub.ok) {
+          await rtdb().ref(`users/${uid}/bloggerBlogs/${blogKey}`).update({ status: 'LIVE', lastErr: '', postsCount: Number(bBlog.postsCount || 0) + 1 });
+        }
+      }
+
+      await rtdb().ref(`users/${uid}/blogPosts`).push({
+        ts: Math.floor(Date.now() / 1000),
+        blogKey,
+        blogName,
+        blogKind,
+        category: body.customPrompt ? 'Custom prompt' : (body.category || 'General'),
+        title: art.title,
+        link: pub.link || '',
+        ok: Boolean(pub.ok),
+        err: pub.ok ? '' : (pub.err || 'Failed'),
+      });
+
+      const shareAccIds = Array.isArray(body.shareAccIds) ? body.shareAccIds : [];
+      if (pub.ok && shareAccIds.length) {
+        const brand = await loadBrand(uid);
+        const shareTxt = `${art.socialPost || art.title}${pub.link ? `\n\n${pub.link}` : ''}`;
+        await postAll(uid, shareAccIds, shareTxt, imgUrl, Boolean(brand.onAuto), pub.link || '', baseUrl, { style: brand.style || 'news_card', badge: (body.category || 'BLOG').toUpperCase().slice(0, 14), headline: art.title });
+      }
+      return res.json({
+        ok: pub.ok,
+        msg: pub.ok ? `Published "${art.title}" to ${blogName}!` : pub.err,
+        err: pub.ok ? '' : pub.err,
+        link: pub.link || '',
+        article: { ...art, imageUrl: imgUrl, html: postHtml },
+      });
     }
     if (action === 'community_post') {
       const title = String(body.title || '').trim(), text = String(body.body || '').trim();
@@ -952,6 +1190,29 @@ main.jg-main{flex:1;padding:18px 28px 36px;max-width:1200px;min-width:0}
 .comm-mini-card:hover{border-color:#d9ae1c}
 .latest-post-card{position:relative;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:14px 16px;margin-bottom:12px;box-shadow:0 4px 14px rgba(43,37,24,.04)}
 .lp-acc-pill{display:inline-block;background:var(--gold-soft);border:1px solid #f2d265;border-radius:99px;padding:2px 10px;font-size:11.5px;font-weight:700;color:#6e4f00;margin-bottom:8px}
+
+/* Blogger Studio Hero, Banner, Blogs & FAQ */
+.blg-step-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-top:14px}
+.blg-step-card{position:relative;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:16px 14px;box-shadow:0 3px 12px rgba(43,37,24,.04)}
+.blg-step-num{position:absolute;top:-9px;left:12px;background:#f97316;color:#fff;font-size:11px;font-weight:800;width:22px;height:22px;border-radius:7px;display:grid;place-items:center;box-shadow:0 2px 6px rgba(249,115,22,.35)}
+.blg-step-ico{width:34px;height:34px;border-radius:10px;background:var(--gold-soft);border:1px solid #f4dc7a;display:grid;place-items:center;font-size:15px;margin:4px 0 10px}
+.blg-connect-banner{background:linear-gradient(135deg,#fb923c 0%,#ea580c 100%);color:#fff;border-radius:20px;padding:18px 20px;box-shadow:0 10px 26px rgba(234,88,12,.25);margin:16px 0}
+.blg-connect-top{display:flex;align-items:center;gap:14px;margin-bottom:14px}
+.blg-b-badge{width:44px;height:44px;border-radius:14px;background:rgba(255,255,255,.22);border:1px solid rgba(255,255,255,.35);display:grid;place-items:center;font-weight:900;font-size:20px;color:#fff;flex-shrink:0}
+.blg-btn-white{background:#fff;color:#1f1a10;border:0;border-radius:11px;padding:10px 16px;font-weight:800;font-size:13.5px;cursor:pointer;display:inline-flex;align-items:center;gap:8px;box-shadow:0 4px 12px rgba(0,0,0,.12)}
+.blg-btn-wp{background:#1d4ed8;color:#fff;border:0;border-radius:11px;padding:10px 16px;font-weight:800;font-size:13.5px;cursor:pointer;display:inline-flex;align-items:center;gap:8px;box-shadow:0 4px 12px rgba(0,0,0,.15)}
+.blg-blog-card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:16px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:10px}
+.blg-meta-box{background:#faf6ec;border:1px solid var(--border);border-radius:12px;padding:10px 12px;font-size:12.5px;display:flex;flex-direction:column;gap:6px}
+.blg-meta-row{display:flex;justify-content:space-between;gap:10px;align-items:center}
+.blg-cat-wrap{display:flex;flex-wrap:wrap;gap:7px;max-height:190px;overflow-y:auto;padding:4px 2px}
+.blg-cat-chip{padding:6px 11px;border-radius:99px;border:1px solid var(--border);background:#fffdf9;font-size:12px;font-weight:600;cursor:pointer;transition:.14s;color:var(--text)}
+.blg-cat-chip.on{background:#f97316;border-color:#ea580c;color:#fff}
+.blg-faq-item{background:var(--card);border:1px solid var(--border);border-radius:14px;margin-bottom:10px;overflow:hidden}
+.blg-faq-q{width:100%;background:transparent;border:0;padding:14px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;text-align:left;font-size:14px;font-weight:700;color:var(--text)}
+.blg-faq-arr{width:26px;height:26px;border-radius:8px;background:var(--gold-soft);border:1px solid #f4dc7a;display:grid;place-items:center;font-size:12px;flex-shrink:0;color:#714e00}
+.blg-faq-a{padding:0 16px 15px;font-size:14px;line-height:1.65;color:var(--text);border-top:1px dashed var(--border);padding-top:12px}
+body.dark .blg-meta-box,body.dark .blg-cat-chip,body.dark .blg-step-card,body.dark .blg-blog-card,body.dark .blg-faq-item{background:#221f19;border-color:var(--border);color:var(--text)}
+body.dark .blg-cat-chip.on{background:#ea580c;border-color:#ea580c;color:#fff}
 
 
 /* Professional Warm Theme Components */
@@ -1472,8 +1733,7 @@ const NAV_ITEMS = [
   { id:'aeo_checker', label:'AEO Checker', badge:'NEW' },
   { id:'editor', label:'Image Editor' },
   { id:'community', label:'Community', badge:'GROW' },
-  { id:'notifications', label:'Notifications' },
-  { id:'settings', label:'Settings' }
+  { id:'notifications', label:'Notifications' }
 ];
 
 function toggleDarkMode() {
@@ -1512,14 +1772,62 @@ function authRun(m) {
   (m === 'in' ? auth.signInWithEmailAndPassword(em, pw) : auth.createUserWithEmailAndPassword(em, pw))
     .catch(function(e){ document.getElementById('authErr').textContent = e.message; });
 }
-function authGoogle() { auth.signInWithPopup(new firebase.auth.GoogleAuthProvider()).catch(function(e){ document.getElementById('authErr').textContent = e.message; }); }
-function authOut() { auth.signOut(); }
+function googleBloggerProvider() {
+  var prov = new firebase.auth.GoogleAuthProvider();
+  prov.addScope('https://www.googleapis.com/auth/blogger');
+  prov.setCustomParameters({ prompt: 'consent', include_granted_scopes: 'true' });
+  return prov;
+}
+window.GMAIL_BLOGGER_TOKEN = '';
+window.syncBloggerAfterGoogleLogin = async function(accessToken, email) {
+  if (!accessToken || !auth.currentUser) return null;
+  try {
+    var r = await apiCall('blogger_sync', { accessToken: accessToken, email: email || '' });
+    if (r.ok && r.count > 0) {
+      flash(r.msg);
+      await refreshApp();
+    }
+    return r;
+  } catch (e) { return null; }
+};
+window.connectBloggerWithGoogle = async function() {
+  var u = auth.currentUser;
+  var prov = googleBloggerProvider();
+  try {
+    var res = u ? await u.reauthenticateWithPopup(prov).catch(function() { return u.linkWithPopup(prov); }).catch(function() { return auth.signInWithPopup(prov); }) : await auth.signInWithPopup(prov);
+    var tok = res && res.credential && res.credential.accessToken;
+    var email = (res && res.user && res.user.email) || '';
+    if (!tok) {
+      flash('Google did not return a Blogger access token. Allow Blogger access in the Google popup or use Manual Token connect below.', true);
+      return;
+    }
+    window.GMAIL_BLOGGER_TOKEN = tok;
+    flash('Fetching every Blogger blog on ' + (email || 'your Google account') + '...');
+    var r = await apiCall('blogger_sync', { accessToken: tok, email: email });
+    flash(r.msg || r.err, !r.ok);
+    await refreshApp();
+  } catch (e) {
+    flash(e.message || 'Could not connect Blogger with Google', true);
+  }
+};
+function authGoogle() {
+  auth.signInWithPopup(googleBloggerProvider()).then(function(res) {
+    var tok = res && res.credential && res.credential.accessToken;
+    if (tok) window.GMAIL_BLOGGER_TOKEN = tok;
+  }).catch(function(e){ document.getElementById('authErr').textContent = e.message; });
+}
+function authOut() { window.GMAIL_BLOGGER_TOKEN = ''; auth.signOut(); }
 
 auth.onAuthStateChanged(async function(u) {
   if (!u) { document.getElementById('loginWrap').style.display = 'grid'; document.getElementById('appShell').classList.remove('on'); return; }
   document.getElementById('loginWrap').style.display = 'none';
   document.getElementById('appShell').classList.add('on');
   await refreshApp();
+  if (window.GMAIL_BLOGGER_TOKEN) {
+    var tok = window.GMAIL_BLOGGER_TOKEN;
+    window.GMAIL_BLOGGER_TOKEN = '';
+    await window.syncBloggerAfterGoogleLogin(tok, u.email || '');
+  }
 });
 
 async function refreshApp() {
