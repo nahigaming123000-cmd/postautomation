@@ -3,7 +3,10 @@
   "version": "2.0.0",
   "private": true,
   "scripts": {
-    "start": "node index.js"
+    "dev": "node index.js",
+    "start": "node index.js",
+    "build": "node --check index.js && node --check lib/db.js && node --check lib/platforms.js && node --check lib/studios-api.js && node --check public/studios.js",
+    "lint": "node --check index.js && node --check lib/db.js && node --check lib/platforms.js && node --check lib/studios-api.js && node --check public/studios.js"
   },
   "engines": {
     "node": ">=20.0.0"

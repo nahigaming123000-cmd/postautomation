@@ -1,17 +1,31 @@
+const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
-const admin = require('firebase-admin');
 const sharp = require('sharp');
 const { XMLParser } = require('fast-xml-parser');
+const { DATABASE_URL, rtdb, verifyUserToken: verifyTokenUnified } = require('./lib/db');
+const { PLATFORM_META, testAccountCreds: testPlatCreds, publishAccount: publishPlatAccount } = require('./lib/platforms');
+const {
+  runGeminiStudio,
+  fetchTrending,
+  extractLinkDetails,
+  runKeywordResearch,
+  runAeoChecker,
+  renderPinImage,
+  testWordPressSite,
+  publishWordPressPost,
+  publishBloggerPost,
+} = require('./lib/studios-api');
 
 const app = express();
-app.use(express.json({ limit: '6mb' }));
+app.use(express.json({ limit: '10mb' }));
+app.get('/studios.js', (req, res) => res.sendFile(path.join(__dirname, 'public', 'studios.js')));
 
 // ==================== CONFIGURATION ====================
-const DATABASE_URL = process.env.FIREBASE_DATABASE_URL || 'https://postautomation-6fdf7-default-rtdb.firebaseio.com';
 const APP_SECRET = process.env.APP_SECRET || crypto.randomBytes(32).toString('hex');
-const DEFAULT_TZ = 'Asia/Kathmandu';
+const DEFAULT_TZ = process.env.DEFAULT_TZ || 'Asia/Kathmandu';
 const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+const FIREBASE_WEB_API_KEY = process.env.FIREBASE_API_KEY || 'AIzaSyDI2Dx3QHjYIAX7JB8MaCKEYUTfidfthpg';
 
 const NEWS_CATEGORIES = {
   world: { label: 'World News', q: 'world breaking news today', feeds: ['https://feeds.bbci.co.uk/news/world/rss.xml', 'https://www.aljazeera.com/xml/rss/all.xml'] },
@@ -41,35 +55,8 @@ function getAppBase(req) {
   return `${proto}://${host}`;
 }
 
-function initAdmin() {
-  if (admin.apps.length) return admin;
-  let credential;
-  if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-    const svc = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT.trim());
-    if (svc.private_key) svc.private_key = svc.private_key.replace(/\\n/g, '\n');
-    credential = admin.credential.cert(svc);
-  } else if (process.env.FIREBASE_PROJECT_ID && process.env.FIREBASE_CLIENT_EMAIL && process.env.FIREBASE_PRIVATE_KEY) {
-    credential = admin.credential.cert({
-      projectId: process.env.FIREBASE_PROJECT_ID,
-      clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-      privateKey: process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n'),
-    });
-  } else {
-    throw new Error('Missing FIREBASE_SERVICE_ACCOUNT environment variable in Vercel.');
-  }
-  admin.initializeApp({ credential, databaseURL: DATABASE_URL });
-  return admin;
-}
-
-function rtdb() {
-  return initAdmin().database();
-}
-
 async function verifyUserToken(req) {
-  const auth = req.headers.authorization || '';
-  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-  if (!token) throw new Error('Missing Authorization token');
-  return await initAdmin().auth().verifyIdToken(token);
+  return await verifyTokenUnified(req, FIREBASE_WEB_API_KEY);
 }
 
 function enc(plain) {
@@ -382,189 +369,19 @@ async function searchCategoryNews(category, query = '', limit = 10) {
 }
 
 // ==================== SOCIAL ACCOUNT APIs ====================
-function oauth1Header(method, fullUrl, creds) {
-  const u = new URL(fullUrl);
-  const baseUrl = `${u.protocol}//${u.host}${u.pathname}`;
-  const oauth = {
-    oauth_consumer_key: creds.api_key || '',
-    oauth_nonce: crypto.randomBytes(16).toString('hex'),
-    oauth_signature_method: 'HMAC-SHA1',
-    oauth_timestamp: String(Math.floor(Date.now() / 1000)),
-    oauth_token: creds.access_token || '',
-    oauth_version: '1.0',
-  };
-  const sigParams = { ...oauth };
-  u.searchParams.forEach((v, k) => { sigParams[k] = v; });
-  const encodedPairs = Object.keys(sigParams).sort().map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(sigParams[k])}`);
-  const base = `${method.toUpperCase()}&${encodeURIComponent(baseUrl)}&${encodeURIComponent(encodedPairs.join('&'))}`;
-  const sigKey = `${encodeURIComponent(creds.api_secret || '')}&${encodeURIComponent(creds.access_secret || '')}`;
-  oauth.oauth_signature = crypto.createHmac('sha1', sigKey).update(base).digest('base64');
-  return 'OAuth ' + Object.keys(oauth).map((k) => `${encodeURIComponent(k)}="${encodeURIComponent(oauth[k])}"`).join(', ');
-}
-
 async function testAccountCreds(type, c) {
-  const g = 'https://graph.facebook.com/v21.0/';
-  try {
-    if (type === 'facebook') {
-      const r = await (await fetchWithTimeout(`${g}${encodeURIComponent(c.page || '')}?fields=name,id,picture.width(200).height(200){url}&access_token=${encodeURIComponent(c.token || '')}`)).json();
-      if (r.id) return { ok: true, info: `Connected: ${r.name || r.id}`, avatar: r.picture?.data?.url || '', remote_name: r.name || '' };
-      return { ok: false, info: r.error?.message || 'Facebook failed', avatar: '', remote_name: '' };
-    }
-    if (type === 'instagram') {
-      const r = await (await fetchWithTimeout(`${g}${encodeURIComponent(c.ig || '')}?fields=username,name,profile_picture_url,id&access_token=${encodeURIComponent(c.token || '')}`)).json();
-      if (r.id) return { ok: true, info: `Connected: ${r.username ? '@' + r.username : r.id}`, avatar: r.profile_picture_url || '', remote_name: r.name || r.username || '' };
-      return { ok: false, info: r.error?.message || 'Instagram failed', avatar: '', remote_name: '' };
-    }
-    if (type === 'telegram') {
-      const tg = `https://api.telegram.org/bot${(c.bot_token || '').trim()}/`;
-      const me = await (await fetchWithTimeout(`${tg}getMe`)).json();
-      if (!me.ok) return { ok: false, info: me.description || 'Invalid bot token', avatar: '', remote_name: '' };
-      const ch = await (await fetchWithTimeout(`${tg}getChat?chat_id=${encodeURIComponent((c.chat_id || '').trim())}`)).json();
-      const rName = ch.ok ? (ch.result?.title || ch.result?.username || `@${me.result?.username}`) : `@${me.result?.username || 'bot'}`;
-      return { ok: true, info: `Connected: ${rName}`, avatar: '', remote_name: rName };
-    }
-    if (type === 'twitter') {
-      const ep = 'https://api.twitter.com/2/users/me?user.fields=profile_image_url,username,name';
-      const r = await (await fetchWithTimeout(ep, { headers: { Authorization: oauth1Header('GET', ep, c) } })).json();
-      if (r.data?.id) return { ok: true, info: `Connected: @${r.data.username}`, avatar: (r.data.profile_image_url || '').replace('_normal.', '_200x200.'), remote_name: r.data.name || `@${r.data.username}` };
-      return { ok: false, info: r.detail || r.title || 'X API failed', avatar: '', remote_name: '' };
-    }
-    if (type === 'pinterest') {
-      const r = await (await fetchWithTimeout(`https://api.pinterest.com/v5/boards/${encodeURIComponent(c.board_id || '')}`, { headers: { Authorization: `Bearer ${(c.token || '').trim()}` } })).json();
-      if (r.id) return { ok: true, info: `Board: ${r.name || r.id}`, avatar: r.media?.image_cover_url || '', remote_name: r.name || '' };
-      return { ok: false, info: r.message || 'Pinterest failed', avatar: '', remote_name: '' };
-    }
-    if (type === 'linkedin') {
-      const r = await (await fetchWithTimeout('https://api.linkedin.com/v2/userinfo', { headers: { Authorization: `Bearer ${c.token || ''}` } })).json();
-      if (r.sub) return { ok: true, info: `Connected: ${r.name || r.sub}`, avatar: r.picture || '', remote_name: r.name || '' };
-      return { ok: false, info: r.message || 'LinkedIn failed', avatar: '', remote_name: '' };
-    }
-  } catch (e) { return { ok: false, info: e.message || 'Test error', avatar: '', remote_name: '' }; }
-  return { ok: false, info: 'Unknown platform', avatar: '', remote_name: '' };
+  return await testPlatCreds(type, c, { fetchWithTimeout });
 }
 
 async function publishAccount(acc, text, imgUrl, brand, applyBrand, link = '', baseUrl = '', brandCtx = {}) {
-  const c = JSON.parse(dec(acc.c || '') || '{}');
-  const g = 'https://graph.facebook.com/v21.0/';
-  let effectiveImgUrl = imgUrl || '';
-  let brandedBuffer = null;
-
-  if (applyBrand && effectiveImgUrl) {
-    try {
-      let srcBuf = null;
-      const mediaMatch = effectiveImgUrl.match(/[?&]id=([a-z0-9_]+)/i);
-      if (mediaMatch && effectiveImgUrl.includes('/api/media')) {
-        const mSnap = await rtdb().ref(`publicMedia/${mediaMatch[1]}`).get();
-        if (mSnap.exists() && mSnap.val()?.data) srcBuf = Buffer.from(mSnap.val().data, 'base64');
-      } else if (isSafePublicUrl(effectiveImgUrl)) {
-        const dl = await fetchWithTimeout(effectiveImgUrl, { headers: { 'User-Agent': 'Mozilla/5.0 JavaGoat/2.0' } }, 20000);
-        if (dl.ok) srcBuf = Buffer.from(await dl.arrayBuffer());
-      }
-      if (srcBuf) {
-        brandedBuffer = await renderBrandedImage(srcBuf, (brand.overrides?.[acc._id] || '').trim() || acc.name || '', (brand.bottomText || '').trim(), brand, brandCtx);
-        if (brandedBuffer && baseUrl) effectiveImgUrl = (await savePublicMedia(brandedBuffer, 'image/jpeg', true, baseUrl)).url;
-      }
-    } catch {}
-  }
-
-  try {
-    if (acc.type === 'facebook') {
-      const pageId = (c.page || '').trim(), token = (c.token || '').trim();
-      if (!pageId || !token) return { ok: false, err: 'Missing Facebook Page ID or token. Remove and re-add this account in Accounts.' };
-      const pt = await (await fetchWithTimeout(`${g}${encodeURIComponent(pageId)}?fields=access_token&access_token=${encodeURIComponent(token)}`)).json();
-      if (pt.error && !pt.access_token) return { ok: false, err: pt.error.message || 'Could not fetch Facebook Page token' };
-      const pageToken = pt.access_token || token;
-      let r;
-      if (brandedBuffer) {
-        const fd = new FormData();
-        fd.append('source', new Blob([brandedBuffer], { type: 'image/jpeg' }), 'post.jpg');
-        fd.append('caption', text);
-        fd.append('access_token', pageToken);
-        r = await (await fetchWithTimeout(`${g}${encodeURIComponent(pageId)}/photos`, { method: 'POST', body: fd })).json();
-      } else if (effectiveImgUrl) {
-        r = await (await fetchWithTimeout(`${g}${encodeURIComponent(pageId)}/photos`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({ url: effectiveImgUrl, caption: text, access_token: pageToken }).toString(),
-        })).json();
-      } else {
-        const p = { message: text, access_token: pageToken };
-        if (link) p.link = link;
-        r = await (await fetchWithTimeout(`${g}${encodeURIComponent(pageId)}/feed`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams(p).toString(),
-        })).json();
-      }
-      return { ok: Boolean(r.id || r.post_id), err: (r.id || r.post_id) ? '' : (r.error?.message || 'Facebook error') };
-    }
-    if (acc.type === 'instagram') {
-      if (!effectiveImgUrl) return { ok: false, err: 'Instagram requires an image URL' };
-      const igId = (c.ig || '').trim(), tok = (c.token || '').trim();
-      const m = await (await fetchWithTimeout(`${g}${encodeURIComponent(igId)}/media`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ image_url: effectiveImgUrl, caption: text, access_token: tok }).toString(),
-      })).json();
-      if (!m.id) return { ok: false, err: m.error?.message || 'IG media error' };
-      await new Promise((res) => setTimeout(res, 2500));
-      const r = await (await fetchWithTimeout(`${g}${encodeURIComponent(igId)}/media_publish`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ creation_id: m.id, access_token: tok }).toString(),
-      })).json();
-      return { ok: Boolean(r.id), err: r.id ? '' : (r.error?.message || 'IG publish error') };
-    }
-    if (acc.type === 'telegram') {
-      const tg = `https://api.telegram.org/bot${(c.bot_token || '').trim()}/`, chat = (c.chat_id || '').trim();
-      let r;
-      if (brandedBuffer) {
-        const fd = new FormData();
-        fd.append('chat_id', chat);
-        fd.append('photo', new Blob([brandedBuffer], { type: 'image/jpeg' }), 'post.jpg');
-        fd.append('caption', strCut(text, 1024));
-        r = await (await fetchWithTimeout(`${tg}sendPhoto`, { method: 'POST', body: fd })).json();
-      } else if (effectiveImgUrl) {
-        r = await (await fetchWithTimeout(`${tg}sendPhoto`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({ chat_id: chat, photo: effectiveImgUrl, caption: strCut(text, 1024) }).toString(),
-        })).json();
-      } else {
-        r = await (await fetchWithTimeout(`${tg}sendMessage`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({ chat_id: chat, text: strCut(text, 4096) }).toString(),
-        })).json();
-      }
-      return { ok: Boolean(r.ok), err: r.ok ? '' : (r.description || 'Telegram error') };
-    }
-    if (acc.type === 'twitter') {
-      const ep = 'https://api.twitter.com/2/tweets';
-      const r = await (await fetchWithTimeout(ep, { method: 'POST', headers: { Authorization: oauth1Header('POST', ep, c), 'Content-Type': 'application/json' }, body: JSON.stringify({ text: text.length > 280 ? text.slice(0, 277) + '...' : text }) })).json();
-      return { ok: Boolean(r.data?.id), err: r.data?.id ? '' : (r.detail || r.title || 'X API error') };
-    }
-    if (acc.type === 'pinterest') {
-      if (!effectiveImgUrl) return { ok: false, err: 'Pinterest requires an image URL' };
-      const payload = { board_id: (c.board_id || '').trim(), title: strCut(text.split('\n')[0] || text, 100), description: strCut(text, 500), media_source: { source_type: 'image_url', url: effectiveImgUrl } };
-      if (link) payload.link = link;
-      const r = await (await fetchWithTimeout('https://api.pinterest.com/v5/pins', { method: 'POST', headers: { Authorization: `Bearer ${(c.token || '').trim()}`, 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })).json();
-      return { ok: Boolean(r.id), err: r.id ? '' : (r.message || 'Pinterest error') };
-    }
-    if (acc.type === 'linkedin') {
-      let author = (c.author_urn || '').trim();
-      if (!author.startsWith('urn:li:')) author = `urn:li:person:${author}`;
-      const share = { shareCommentary: { text: strCut(text, 3000) }, shareMediaCategory: link ? 'ARTICLE' : 'NONE' };
-      if (link) share.media = [{ status: 'READY', originalUrl: link }];
-      const r = await (await fetchWithTimeout('https://api.linkedin.com/v2/ugcPosts', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${(c.token || '').trim()}`, 'X-Restli-Protocol-Version': '2.0.0', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ author, lifecycleState: 'PUBLISHED', specificContent: { 'com.linkedin.ugc.ShareContent': share }, visibility: { 'com.linkedin.ugc.MemberNetworkVisibility': 'PUBLIC' } }),
-      })).json();
-      return { ok: Boolean(r.id), err: r.id ? '' : (r.message || 'LinkedIn error') };
-    }
-  } catch (e) { return { ok: false, err: e.message || 'Publish error' }; }
-  return { ok: false, err: 'Unsupported platform' };
+  return await publishPlatAccount(acc, text, imgUrl, brand, applyBrand, link, baseUrl, brandCtx, {
+    dec,
+    rtdb,
+    isSafePublicUrl,
+    fetchWithTimeout,
+    renderBrandedImage,
+    savePublicMedia,
+  });
 }
 
 async function postAll(uid, accIds, text, imgUrl = '', applyBrand = false, link = '', baseUrl = '', brandCtx = {}) {
@@ -575,7 +392,8 @@ async function postAll(uid, accIds, text, imgUrl = '', applyBrand = false, link 
     if (!accs[aid]) continue;
     const a = { ...accs[aid], _id: aid };
     const r = await publishAccount(a, text, imgUrl, brand, applyBrand, link, baseUrl, brandCtx);
-    await rtdb().ref(`users/${uid}/posts`).push({ ts: Math.floor(Date.now() / 1000), text, img: imgUrl, acc: a.name, avatar: a.avatar || '', type: a.type, ok: r.ok, err: r.err });
+    await rtdb().ref(`users/${uid}/accounts/${aid}`).update({ lastOk: r.ok, lastErr: r.ok ? '' : (r.err || 'Publish error') });
+    await rtdb().ref(`users/${uid}/posts`).push({ ts: Math.floor(Date.now() / 1000), text, img: imgUrl, accId: aid, acc: a.name, avatar: a.avatar || '', type: a.type, ok: r.ok, err: r.err });
     if (!r.ok) await addNotif(uid, `Post failed on ${a.name}`, r.err);
     out[a.name] = r;
   }
@@ -744,14 +562,28 @@ app.post('/api/app', async (req, res) => {
   try {
     const decoded = await verifyUserToken(req);
     const uid = decoded.uid, baseUrl = getAppBase(req), body = req.body || {}, action = req.query.action || body.action || 'bootstrap';
+    const studioDeps = { dec, isSafePublicUrl, fetchWithTimeout, discoverGeminiModels, GEMINI_MODELS };
 
     if (action === 'bootstrap') {
       await rtdb().ref(`users/${uid}/profile`).update({ email: decoded.email || '', name: decoded.name || '', last: Math.floor(Date.now() / 1000) });
-      const [accounts, jobs, geminiRaw, posts, queue, notifications, branding, profile] = await Promise.all([loadCol(uid, 'accounts'), loadCol(uid, 'jobs'), loadCol(uid, 'gemini'), loadCol(uid, 'posts'), loadCol(uid, 'queue'), loadCol(uid, 'notifications'), loadBrand(uid), loadCol(uid, 'profile')]);
-      const gemini = {}, safeAcc = {};
+      const [accounts, jobs, geminiRaw, posts, queue, notifications, branding, profile, wpRaw, commSnap] = await Promise.all([
+        loadCol(uid, 'accounts'),
+        loadCol(uid, 'jobs'),
+        loadCol(uid, 'gemini'),
+        loadCol(uid, 'posts'),
+        loadCol(uid, 'queue'),
+        loadCol(uid, 'notifications'),
+        loadBrand(uid),
+        loadCol(uid, 'profile'),
+        loadCol(uid, 'wpSites'),
+        rtdb().ref('community/posts').get(),
+      ]);
+      const gemini = {}, safeAcc = {}, wpSites = {};
       for (const [k, v] of Object.entries(geminiRaw)) { const raw = dec(v); gemini[k] = raw ? `${raw.slice(0, 5)}••••${raw.slice(-4)}` : 'Key'; }
-      for (const [k, a] of Object.entries(accounts)) safeAcc[k] = { type: a.type, name: a.name, avatar: a.avatar || '' };
-      return res.json({ ok: true, uid, email: decoded.email || '', name: decoded.name || '', tz: profile.tz || DEFAULT_TZ, accounts: safeAcc, jobs, gemini, posts, queue, notifications, branding, categories: NEWS_CATEGORIES, brandStyles: BRAND_STYLES });
+      for (const [k, a] of Object.entries(accounts)) safeAcc[k] = { type: a.type, name: a.name, avatar: a.avatar || '', lastOk: a.lastOk !== false, lastErr: a.lastErr || '' };
+      for (const [k, s] of Object.entries(wpRaw)) wpSites[k] = { url: s.url, name: s.name || s.url, username: s.username || '' };
+      const community = commSnap.exists() ? (commSnap.val() || {}) : {};
+      return res.json({ ok: true, uid, email: decoded.email || '', name: decoded.name || '', tz: profile.tz || DEFAULT_TZ, accounts: safeAcc, jobs, gemini, posts, queue, notifications, branding, wpSites, community, categories: NEWS_CATEGORIES, brandStyles: BRAND_STYLES });
     }
     if (action === 'upload_media') {
       const m = String(body.dataUrl || '').match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,(.+)$/i);
@@ -775,18 +607,29 @@ app.post('/api/app', async (req, res) => {
     }
     if (action === 'add_account') {
       const check = await testAccountCreds(body.type, body.creds || {});
-      await rtdb().ref(`users/${uid}/accounts`).push({ type: body.type, name: (body.name || '').trim() || check.remote_name || body.type, avatar: check.avatar || '', c: enc(JSON.stringify(body.creds || {})) });
+      await rtdb().ref(`users/${uid}/accounts`).push({
+        type: body.type,
+        name: (body.name || '').trim() || check.remote_name || body.type,
+        avatar: check.avatar || '',
+        lastOk: check.ok,
+        lastErr: check.ok ? '' : check.info,
+        c: enc(JSON.stringify(body.creds || {})),
+      });
       return res.json({ ok: check.ok, msg: check.ok ? `Account saved! (${check.info})` : `Saved, but test returned: ${check.info}` });
     }
     if (action === 'test_account') {
       const a = (await loadCol(uid, 'accounts'))[body.id];
       if (!a) return res.status(404).json({ ok: false, info: 'Not found' });
       const check = await testAccountCreds(a.type, JSON.parse(dec(a.c || '') || '{}'));
-      if (check.ok && check.avatar) await rtdb().ref(`users/${uid}/accounts/${body.id}`).update({ avatar: check.avatar });
+      await rtdb().ref(`users/${uid}/accounts/${body.id}`).update({
+        ...(check.ok && check.avatar ? { avatar: check.avatar } : {}),
+        lastOk: check.ok,
+        lastErr: check.ok ? '' : check.info,
+      });
       return res.json(check);
     }
     if (action === 'delete_item') {
-      if (!['gemini', 'accounts', 'jobs', 'queue', 'notifications'].includes(body.col) || !/^[-\w]+$/.test(String(body.id || ''))) return res.status(400).json({ ok: false, err: 'Invalid target' });
+      if (!['gemini', 'accounts', 'jobs', 'queue', 'notifications', 'wpSites', 'posts'].includes(body.col) || !/^[-\w]+$/.test(String(body.id || ''))) return res.status(400).json({ ok: false, err: 'Invalid target' });
       await rtdb().ref(`users/${uid}/${body.col}/${body.id}`).remove();
       return res.json({ ok: true, msg: 'Removed.' });
     }
@@ -825,6 +668,21 @@ app.post('/api/app', async (req, res) => {
       for (const [n, v] of Object.entries(r)) parts.push(`${n}: ${v.ok ? 'Sent' : `Failed (${v.err})`}`);
       return res.json({ ok: !anyErr && parts.length > 0, msg: parts.join(' · ') || 'No accounts posted.' });
     }
+    if (action === 'retry_post') {
+      const posts = await loadCol(uid, 'posts');
+      const p = posts[body.postId];
+      if (!p) return res.status(404).json({ ok: false, err: 'Post not found' });
+      const accs = await loadCol(uid, 'accounts');
+      let targetAccId = p.accId && accs[p.accId] ? p.accId : '';
+      if (!targetAccId) {
+        const found = Object.entries(accs).find(([, a]) => a.name === p.acc && a.type === p.type);
+        if (found) targetAccId = found[0];
+      }
+      if (!targetAccId) return res.status(400).json({ ok: false, err: 'Original account no longer connected. Use Edit to pick an account.' });
+      const r = await postAll(uid, [targetAccId], p.text || '', p.img || '', false, '', baseUrl);
+      const first = Object.values(r)[0] || { ok: false, err: 'Failed' };
+      return res.json({ ok: first.ok, msg: first.ok ? 'Retried and sent!' : `Retry failed: ${first.err}` });
+    }
     if (action === 'bulk_schedule') {
       if (!Array.isArray(body.accIds) || !body.accIds.length) return res.status(400).json({ ok: false, err: 'Pick at least one account.' });
       let queued = 0;
@@ -850,6 +708,165 @@ app.post('/api/app', async (req, res) => {
     if (action === 'test_rss') { const items = await fetchRssItems(body.url || ''); return res.json({ ok: items.length > 0, items: items.slice(0, 5) }); }
     if (action === 'test_gemini') return res.json(await genAi(Object.values(await loadCol(uid, 'gemini')), 'Short tip for digital creators', 'English', '20 to 35', true));
     if (action === 'run_cron_user') { const acts = await processUserSchedule(uid, baseUrl); return res.json({ ok: true, ran: acts.length, msg: acts.join(' · ') || 'Checked — nothing due right now.' }); }
+
+    // ==================== NEW STUDIOS & RESEARCH ACTIONS ====================
+    if (action === 'get_trending') {
+      return res.json(await fetchTrending(body.geo || 'BD', fetchWithTimeout));
+    }
+    if (action === 'extract_link') {
+      return res.json(await extractLinkDetails(body.url || '', { isSafePublicUrl, fetchWithTimeout }));
+    }
+    if (action === 'link_to_posts') {
+      const info = await extractLinkDetails(body.url || '', { isSafePublicUrl, fetchWithTimeout });
+      if (!info.ok) return res.json(info);
+      const keys = Object.values(await loadCol(uid, 'gemini'));
+      if (!keys.length) {
+        return res.json({
+          ok: true,
+          title: info.title,
+          img: info.img,
+          posts: [
+            { platform: 'Facebook / LinkedIn', text: `${info.title}\n\n${info.desc}\n\nRead more: ${info.url}` },
+            { platform: 'X / Bluesky / Threads', text: `${strCut(info.title, 200)}\n${info.url}` },
+          ],
+        });
+      }
+      const g = await runGeminiStudio(
+        keys,
+        `Convert this webpage into 3 ready-to-publish social posts (Tone: ${body.tone || 'Engaging'}).
+Title: ${info.title}
+Description: ${info.desc}
+Excerpt: ${info.body.slice(0, 1200)}
+URL: ${info.url}
+Return ONLY JSON: {"posts":[{"platform":"Facebook / LinkedIn","text":"..."},{"platform":"X / Bluesky / Threads","text":"under 260 chars with URL"},{"platform":"Instagram / Pinterest","text":"engaging caption + 3 hashtags"}]}`,
+        studioDeps
+      );
+      if (!g.ok) return res.json(g);
+      return res.json({ ok: true, title: info.title, img: info.img, posts: g.data?.posts || [] });
+    }
+    if (action === 'keyword_research') {
+      const keys = Object.values(await loadCol(uid, 'gemini'));
+      return res.json(await runKeywordResearch(body.seed, body.geo, keys, studioDeps));
+    }
+    if (action === 'aeo_check') {
+      const keys = Object.values(await loadCol(uid, 'gemini'));
+      return res.json(await runAeoChecker(body.url, keys, studioDeps));
+    }
+    if (action === 'render_pin') {
+      let srcBuf = null;
+      const imgUrl = String(body.imgUrl || '').trim();
+      if (imgUrl) {
+        const mediaMatch = imgUrl.match(/[?&]id=([a-z0-9_]+)/i);
+        if (mediaMatch && imgUrl.includes('/api/media')) {
+          const mSnap = await rtdb().ref(`publicMedia/${mediaMatch[1]}`).get();
+          if (mSnap.exists() && mSnap.val()?.data) srcBuf = Buffer.from(mSnap.val().data, 'base64');
+        } else if (isSafePublicUrl(imgUrl)) {
+          const dl = await fetchWithTimeout(imgUrl, {}, 15000);
+          if (dl.ok) srcBuf = Buffer.from(await dl.arrayBuffer());
+        }
+      }
+      const brand = await loadBrand(uid);
+      const pinBuf = await renderPinImage(srcBuf, body.title, body.badge, body.cta, brand, sharp);
+      const saved = await savePublicMedia(pinBuf, 'image/jpeg', false, baseUrl);
+      return res.json({ ok: true, url: saved.url });
+    }
+    if (action === 'wp_save_site') {
+      const check = await testWordPressSite(body, fetchWithTimeout);
+      if (!check.ok) return res.json(check);
+      await rtdb().ref(`users/${uid}/wpSites`).push({
+        url: String(body.url || '').trim().replace(/\/$/, ''),
+        name: check.name,
+        username: String(body.username || '').trim(),
+        passEnc: enc(String(body.appPassword || '').trim()),
+      });
+      return res.json({ ok: true, msg: check.msg });
+    }
+    if (action === 'wp_publish') {
+      const site = (await loadCol(uid, 'wpSites'))[body.siteId];
+      if (!site) return res.status(404).json({ ok: false, err: 'WordPress site not found' });
+      return res.json(await publishWordPressPost({ url: site.url, username: site.username, appPassword: dec(site.passEnc) }, { ...(body.post || {}), status: body.status || 'draft' }, fetchWithTimeout));
+    }
+    if (action === 'blogger_publish') {
+      return res.json(await publishBloggerPost({ blogId: body.blogId, token: body.token }, body.post || {}, fetchWithTimeout));
+    }
+    if (action === 'community_post') {
+      const title = String(body.title || '').trim(), text = String(body.body || '').trim();
+      if (!title || !text) return res.status(400).json({ ok: false, err: 'Enter both a title and message.' });
+      const profile = await loadCol(uid, 'profile');
+      const author = profile.name || decoded.name || (decoded.email || 'Creator').split('@')[0];
+      await rtdb().ref('community/posts').push({ uid, author, title, tag: body.tag || 'Discussion', body: text, ts: Math.floor(Date.now() / 1000), likes: 0 });
+      return res.json({ ok: true, msg: 'Published to Community!' });
+    }
+    if (action === 'community_like') {
+      const pRef = rtdb().ref(`community/posts/${body.id}`);
+      const snap = await pRef.get();
+      if (!snap.exists()) return res.status(404).json({ ok: false, err: 'Not found' });
+      const cur = snap.val() || {};
+      await pRef.update({ likes: Number(cur.likes || 0) + 1 });
+      return res.json({ ok: true });
+    }
+    if (action === 'community_reply') {
+      const text = String(body.text || '').trim();
+      if (!text) return res.status(400).json({ ok: false, err: 'Reply cannot be empty' });
+      const profile = await loadCol(uid, 'profile');
+      const author = profile.name || decoded.name || (decoded.email || 'Creator').split('@')[0];
+      await rtdb().ref(`community/posts/${body.id}/replies`).push({ uid, author, text, ts: Math.floor(Date.now() / 1000) });
+      return res.json({ ok: true });
+    }
+    if (action === 'run_studio') {
+      const keys = Object.values(await loadCol(uid, 'gemini'));
+      const st = body.studio;
+      const prompts = {
+        prompts_content: `Topic: ${body.topic}. Platform: ${body.platform}. Return ONLY JSON: {"beforePrompt":"detailed AI prompt for before state","afterPrompt":"detailed AI prompt for dramatic after state","reelCaption":"viral reel hook + caption + hashtags","blogOutline":"300 word mini blog post explaining the prompt transformation"}`,
+        faceless_studio: `Create a ${body.duration || 45}s faceless video storyboard about "${body.topic}" in style "${body.style || 'Modern'}". Return ONLY JSON: {"title":"...","scenes":[{"title":"2-4 word scene title","narration":"15-22 word voiceover line","visualPrompt":"short English photo prompt","duration":5}]}`,
+        shorts_generator: `Create ${body.count || 5} distinct viral Shorts/Reels scripts in ${body.lang || 'English'} about "${body.topic}". Return ONLY JSON: {"shorts":[{"title":"...","hook":"first 3-sec spoken hook","script":"45-70 word punchy script","hashtags":"#tag1 #tag2 #tag3"}]}`,
+        threads_grow: `Create a ${body.days || 14}-day Threads growth posting plan for niche "${body.topic}" promoting "${body.link || ''}". Mix value threads, questions, and soft-sell posts. Return ONLY JSON: {"days":[{"day":1,"type":"Value Hook","post":"ready to publish Threads post under 450 chars"}]}`,
+        audio_maker: `Create a rich storytelling audio script (Part 1) and blog continuation (Part 2) about "${body.topic}" in ${body.lang || 'English'} (Genre: ${body.style || 'Storytelling'}). Return ONLY JSON: {"title":"...","part1Narration":"engaging 700+ word spoken audio narrative with natural pauses","part2BlogText":"450 word Part 2 summary & takeaways","part2BlogHtml":"<h2>Part 2: Deep Dive</h2><p>...</p>"}`,
+        music_scripts: `Create an AI music prompt & arrangement script for genre "${body.genre}" and mood "${body.topic}" tailored for acemusic.ai/Suno. Return ONLY JSON: {"title":"track title","bpm":"e.g. 142 BPM","key":"e.g. F# Minor","prompt":"detailed style/instrument/mix prompt","arrangement":"[Intro]\\n...\\n[Build]\\n...\\n[Drop]\\n...\\n[Outro]\\n..."}`,
+        shorts_maker: `Extract 3 high-retention short video clips from this source: ${strCut(body.source, 3500)}. Return ONLY JSON: {"clips":[{"title":"clip title","hook":"3-sec opening hook","script":"punchy 45-75 word short script"}]}`,
+        pin_affiliate: `Create high-converting Pinterest Affiliate Pin copy for "${body.topic}" (${body.url || ''}). Return ONLY JSON: {"pinTitle":"catchy under 90 chars","pinDescription":"SEO Pinterest description with keywords & affiliate disclosure","badge":"TOP DEAL","cta":"Shop Now"}`,
+        video_translator: `Translate the following video script/SRT into ${body.lang || 'English'} keeping timestamps/SRT structure if present: ${strCut(body.source, 3500)}. Return ONLY JSON: {"title":"translated title","translatedText":"full translated script","srt":"SRT formatted subtitles","caption":"localized social caption + hashtags"}`,
+        carousel: `Create a ${body.count || 5}-slide high-save social carousel on "${body.topic}". Slide 1 is the Hook, middle slides are actionable points, final slide is CTA. Return ONLY JSON: {"caption":"engaging post caption + hashtags","slides":[{"heading":"short 3-6 word slide title","body":"concise 14-24 word slide body text"}]}`,
+        blogger: `Write a complete SEO Blogger article in ${body.lang || 'English'} (~${body.words || 1000} words) about "${body.topic}". Return ONLY JSON: {"title":"SEO H1 title","metaDescription":"150 char summary","tags":["tag1","tag2","tag3"],"html":"clean HTML using <h2>, <p>, <ul>, <li>, and a 2-question FAQ section","socialPost":"short teaser post to share this article"}`,
+        news_maker: `Turn this news story into an original SEO blog article AND a social post. Title: ${body.title}. Summary: ${body.desc}. Source link: ${body.link}. Return ONLY JSON: {"title":"engaging news headline","metaDescription":"summary","tags":["News","Update"],"html":"<p>...</p><h2>Key Takeaways</h2><ul><li>...</li></ul>","socialPost":"engaging social post summarizing the news with ${body.link}"}`,
+        quiz_maker: `Create an engaging ${body.count || 5}-question ${body.difficulty || 'Medium'} trivia quiz on "${body.topic}". Return ONLY JSON: {"title":"Quiz Title","socialTeaser":"fun social post inviting followers to play the quiz","questions":[{"q":"question text","options":["A","B","C","D"],"answerIndex":0}]}`,
+        bilibili: `Create a Bilibili video package in Simplified Chinese (简体中文) for topic "${body.topic}" in zone "${body.zone}". Return ONLY JSON: {"chineseTitle":"吸引人的B站标题","tags":["标签1","标签2","标签3","标签4"],"description":"B站视频简介与三连引导","script":"分镜脚本文案（含开场弹幕互动引导）"}`,
+        pin_blogger: `Create a complete blog article AND a matching Pinterest Pin for "${body.topic}" (${body.link || ''}). Return ONLY JSON: {"title":"Blog SEO Title","metaDescription":"summary","tags":["tag1","tag2"],"html":"<h2>...</h2><p>...</p>","pinTitle":"Tall Pin Headline","socialPost":"Pinterest Pin description + ${body.link || ''}"}`,
+        bee_tiktok: `Turn this source/topic into a viral TikTok short script (Angle: ${body.angle}): ${strCut(body.topic, 1500)}. Return ONLY JSON: {"title":"...","hook":"scroll-stopping 3-sec hook","script":"spoken script with [on-screen text] cues","caption":"TikTok caption + 4 hashtags"}`,
+        scripts_hooks: `Generate 5 distinct viral opening hooks for a "${body.format}" video about "${body.topic}". Return ONLY JSON: {"hooks":["Hook 1","Hook 2","Hook 3","Hook 4","Hook 5"]}`,
+        scripts_full: `Expand this winning hook into a full "${body.format}" script with timestamps, B-roll cues, and CTA. Topic: "${body.topic}". Hook: "${body.hook}". Return ONLY JSON: {"script":"[0:00] Hook...\\n[0:15] ..."}`,
+        voice_polish: `Polish this voiceover script so it sounds natural, rhythmic, and clear when spoken aloud: ${strCut(body.script, 2500)}. Return ONLY JSON: {"polished":"improved spoken script"}`,
+        wordpress: `Write a complete WordPress post in ${body.lang || 'English'} about "${body.topic}". ${body.videoUrl ? `Embed or reference this video URL cleanly: ${body.videoUrl}.` : ''} Return ONLY JSON: {"title":"WordPress Post Title","metaDescription":"SEO excerpt","tags":["tag1","tag2"],"html":"well-structured HTML with <h2>, <p>, <ul><li>","socialPost":"social teaser caption"}`,
+        traffic_gainer: `Create 3 high-curiosity Reel/Short scripts designed to drive traffic to "${body.topic}" using CTA keyword "${body.cta || 'LINK'}". Return ONLY JSON: {"reels":[{"hook":"3-sec hook","script":"short script ending with Comment ${body.cta || 'LINK'}","caption":"Reel caption driving readers to the link"}]}`,
+        pinterest_prompts: `Generate 6 detailed, aesthetic AI image prompts for Google Flow / Imagen in category "${body.category}" (${body.topic || ''}). Return ONLY JSON: {"prompts":[{"title":"Short Pin Title","prompt":"detailed photographic prompt with lighting, lens, composition"}]}`,
+        alpha_blogging: `Look closely at the uploaded pictures and write a rich, engaging illustrated blog article about them. Extra context: ${body.topic || 'None'}. Return ONLY JSON: {"title":"Article Title","metaDescription":"summary","tags":["photo","blog"],"html":"<h2>...</h2><p>Detailed story and observations about the photos...</p>","socialPost":"social media caption"}`,
+      };
+
+      if (!prompts[st]) return res.status(400).json({ ok: false, err: 'Unknown studio' });
+      const g = await runGeminiStudio(keys, prompts[st], studioDeps, st === 'alpha_blogging' ? (body.images || []) : []);
+      if (!g.ok) return res.json(g);
+
+      const extra = {};
+      if (st === 'faceless_studio' && Array.isArray(g.data?.scenes)) {
+        extra.sceneImgs = g.data.scenes.map((sc) => aiImageUrl(sc.visualPrompt || body.topic));
+      }
+      if (st === 'pin_affiliate' || st === 'pin_blogger') {
+        let srcBuf = null;
+        const pImg = body.imgUrl || aiImageUrl(body.topic || g.data?.pinTitle || 'editorial photography');
+        if (isSafePublicUrl(pImg)) {
+          try {
+            const dl = await fetchWithTimeout(pImg, {}, 15000);
+            if (dl.ok) srcBuf = Buffer.from(await dl.arrayBuffer());
+          } catch {}
+        }
+        const brand = await loadBrand(uid);
+        const pinBuf = await renderPinImage(srcBuf, g.data?.pinTitle || body.topic, g.data?.badge || (st === 'pin_affiliate' ? 'TOP PICK' : 'BLOG POST'), g.data?.cta || 'Read More', brand, sharp);
+        extra.pinUrl = (await savePublicMedia(pinBuf, 'image/jpeg', false, baseUrl)).url;
+      }
+      if (st === 'news_maker') extra.imageUrl = body.imgUrl || '';
+      return res.json({ ok: true, model: g.model, data: g.data, ...extra });
+    }
+
     return res.status(400).json({ ok: false, err: 'Unknown action' });
   } catch (e) {
     return res.status(401).json({ ok: false, err: e.message || 'Auth error' });
@@ -867,8 +884,15 @@ const HTML = `<!doctype html>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 <style>
 :root{--bg:#f6f1e7;--card:#fff;--border:#ebe2d0;--text:#2b2518;--muted:#7a705d;--gold:#ffd23f;--gold-d:#d9ae1c;--gold-soft:#fff7d6;--shadow:0 8px 22px rgba(43,37,24,.06)}
+body.dark{--bg:#12110e;--card:#1c1a16;--border:#2e2a22;--text:#f5efe2;--muted:#a39884;--gold-soft:#312913;--shadow:0 8px 24px rgba(0,0,0,.35)}
+body.dark aside.jg-aside{background:#181612;border-color:var(--border)}
+body.dark .nav-item:hover{background:#25221b}
+body.dark input[type=text],body.dark input[type=email],body.dark input[type=password],body.dark input[type=url],body.dark input[type=datetime-local],body.dark input[type=file],body.dark input[type=number],body.dark select,body.dark textarea{background:#151310;border-color:#353026;color:var(--text)}
+body.dark .logout-btn,body.dark .btn.ghost,body.dark .back-link,body.dark .acc-pick,body.dark .cat-chip,body.dark .bs-card,body.dark .news-item,body.dark .bulk-row,body.dark .sw-row,body.dark .top-header,body.dark .hdr-icon-btn,body.dark .studio-card,body.dark .trend-chip,body.dark .code-box,body.dark .article-preview,body.dark .latest-post-card,body.dark .comm-mini-card{background:#221f19;border-color:var(--border);color:var(--text)}
+body.dark .top-header{background:rgba(28,26,22,.92)}
+body.dark code{background:#2a261e;color:#ffd23f}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--text);min-height:100vh}
+body{margin:0;background:var(--bg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--text);min-height:100vh;transition:background .15s,color .15s}
 a{color:inherit} code{background:#f3ecdc;padding:2px 6px;border-radius:6px;font-size:12px}
 
 /* Login */
@@ -880,25 +904,55 @@ a{color:inherit} code{background:#f3ecdc;padding:2px 6px;border-radius:6px;font-
 
 /* Shell */
 .shell{display:none;min-height:100vh}.shell.on{display:flex}
-aside.jg-aside{width:236px;padding:16px 14px;background:#fffdf9;border-right:1px solid var(--border);position:sticky;top:0;height:100vh;display:flex;flex-direction:column;flex-shrink:0}
-.brand-row{display:flex;align-items:center;gap:10px;padding:4px 8px 18px;text-decoration:none;cursor:pointer}
+aside.jg-aside{width:248px;padding:14px 12px;background:#fffdf9;border-right:1px solid var(--border);position:sticky;top:0;height:100vh;display:flex;flex-direction:column;flex-shrink:0}
+.brand-row{display:flex;align-items:center;gap:10px;padding:4px 8px 14px;text-decoration:none;cursor:pointer}
 .brand-badge{width:34px;height:34px;border-radius:10px;background:#1e1a12;color:var(--gold);display:grid;place-items:center;font-weight:800;font-size:14px}
 .brand-text{font-size:20px;font-weight:800}.brand-text u{text-decoration-color:var(--gold);text-decoration-thickness:3px;text-underline-offset:3px}
-.nav-list{flex:1;overflow-y:auto}
-.nav-item{display:flex;align-items:center;gap:11px;padding:8px 10px;border-radius:12px;text-decoration:none;font-size:14px;font-weight:500;margin-bottom:3px;border:1px solid transparent;cursor:pointer;transition:.15s}
+.nav-list{flex:1;overflow-y:auto;padding-right:2px}
+.nav-item{position:relative;display:flex;align-items:center;gap:10px;padding:7px 9px;border-radius:12px;text-decoration:none;font-size:13.5px;font-weight:500;margin-bottom:3px;border:1px solid transparent;cursor:pointer;transition:.15s}
 .nav-item:hover{background:#faf5ea}
 .nav-item.on{background:var(--gold-soft);border-color:#f2d265;font-weight:700}
 .nico{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;flex-shrink:0;box-shadow:0 2px 5px rgba(0,0,0,.1)}
 .nico svg{width:16px;height:16px}
 .nbadge{margin-left:auto;background:#ef4444;color:#fff;font-size:11px;font-weight:700;padding:1px 6px;border-radius:99px}
-.side-foot{border-top:1px solid var(--border);padding-top:12px;margin-top:8px}
-.user-box{display:flex;align-items:center;gap:10px;padding:6px 6px 10px}
-.avatar{width:34px;height:34px;border-radius:50%;background:var(--gold);display:grid;place-items:center;font-weight:800;font-size:15px;flex-shrink:0}
+.sbadge{position:absolute;top:3px;left:32px;font-size:8.5px;font-weight:800;padding:1px 5px;border-radius:99px;letter-spacing:.4px;color:#fff;pointer-events:none;box-shadow:0 1px 3px rgba(0,0,0,.2)}
+.sbadge.new{background:#ea580c}.sbadge.grow{background:#16a34a}
+.side-foot{border-top:1px solid var(--border);padding-top:10px;margin-top:8px}
+.user-box{display:flex;align-items:center;gap:10px;padding:6px 6px 8px}
+.avatar{width:34px;height:34px;border-radius:50%;background:var(--gold);color:#211b0f;display:grid;place-items:center;font-weight:800;font-size:15px;flex-shrink:0}
 .u-meta{min-width:0}.u-name{font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.u-mail{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .logout-btn{width:100%;display:flex;align-items:center;justify-content:center;gap:6px;padding:8px;border-radius:10px;border:1px solid var(--border);background:#fff;cursor:pointer;font-size:13px;font-weight:600}
 .tk-pill{font-size:11px;color:var(--muted);text-align:center;margin-top:8px;display:flex;align-items:center;justify-content:center;gap:5px}
 .dot{width:7px;height:7px;border-radius:50%;background:#22c55e;display:inline-block}
-main.jg-main{flex:1;padding:28px 32px;max-width:1180px;min-width:0}
+main.jg-main{flex:1;padding:18px 28px 36px;max-width:1200px;min-width:0}
+
+/* Top Header Bar */
+.top-header{display:flex;align-items:center;justify-content:space-between;gap:12px;background:rgba(255,253,249,.92);backdrop-filter:blur(8px);border:1px solid var(--border);border-radius:18px;padding:9px 14px;margin-bottom:20px;box-shadow:0 4px 14px rgba(43,37,24,.05);position:sticky;top:10px;z-index:40}
+.hdr-user{display:flex;align-items:center;gap:10px;min-width:0}
+.hdr-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.hdr-status-pill{display:inline-flex;align-items:center;gap:6px;background:var(--gold-soft);border:1px solid #f2d265;padding:5px 11px;border-radius:99px;font-size:12px;font-weight:700;color:#714e00}
+.hdr-icon-btn{position:relative;width:36px;height:36px;border-radius:10px;border:1px solid var(--border);background:#fff;color:var(--text);display:grid;place-items:center;cursor:pointer;font-size:14px;transition:.15s}
+.hdr-icon-btn:hover{border-color:#d9ae1c;background:var(--gold-soft)}
+.hdr-nbadge{position:absolute;top:-5px;right:-5px;background:#ef4444;color:#fff;font-size:10px;font-weight:800;padding:1px 5px;border-radius:99px;line-height:1.2}
+
+/* Health Banner, Studio Grid, Trends, Code Box & Latest Posts */
+.health-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;border-radius:14px;padding:11px 16px;margin-bottom:16px;font-size:13.5px}
+.studio-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:22px}
+.studio-card{position:relative;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:14px 15px;display:flex;align-items:center;gap:12px;cursor:pointer;transition:.16s;box-shadow:0 4px 14px rgba(43,37,24,.04)}
+.studio-card:hover{transform:translateY(-2px);border-color:#e5c65c;box-shadow:0 10px 22px rgba(43,37,24,.09)}
+.studio-card h3{margin:0 0 2px;font-size:14px;font-weight:700}.studio-card p{margin:0;font-size:12px;color:var(--muted);line-height:1.35}
+.st-badge{position:absolute;top:-7px;right:10px;font-size:9.5px;font-weight:800;padding:2px 7px;border-radius:99px;color:#fff;letter-spacing:.4px}
+.st-badge.new{background:#ea580c}.st-badge.grow{background:#16a34a}
+.trend-chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.trend-chip{display:inline-flex;align-items:center;gap:7px;padding:7px 12px;border-radius:99px;border:1px solid var(--border);background:#fffdf9;font-size:12.5px;font-weight:600;cursor:pointer;color:var(--text);transition:.15s}
+.trend-chip:hover{border-color:#d9ae1c;background:var(--gold-soft)}
+.tr-vol{font-size:11px;font-weight:800;color:#dc2626}
+.code-box{background:#faf6ec;border:1px solid var(--border);border-radius:12px;padding:12px;font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word;margin-top:6px}
+.comm-mini-card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:13px;cursor:pointer;display:flex;flex-direction:column;gap:6px;transition:.15s}
+.comm-mini-card:hover{border-color:#d9ae1c}
+.latest-post-card{position:relative;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:14px 16px;margin-bottom:12px;box-shadow:0 4px 14px rgba(43,37,24,.04)}
+.lp-acc-pill{display:inline-block;background:var(--gold-soft);border:1px solid #f2d265;border-radius:99px;padding:2px 10px;font-size:11.5px;font-weight:700;color:#6e4f00;margin-bottom:8px}
+
 
 /* Professional Warm Theme Components */
 .top-bar{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:20px}
@@ -1056,8 +1110,9 @@ th{font-size:12px;text-transform:uppercase;color:var(--muted)}
 .gradient-preset{height:40px;border-radius:8px;cursor:pointer;border:2px solid transparent}.gradient-preset.active{border-color:#0F172A}
 .shape-btn{border:2px solid #E2E8F0;height:64px;border-radius:12px;background:#fff}
 
+@media(max-width:1020px){.studio-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:900px){.grid-2,.grid-2-eq,.brand-style-grid{grid-template-columns:1fr}.bulk-row{grid-template-columns:1fr}}
-@media(max-width:740px){.shell.on{display:block}aside.jg-aside{width:auto;height:auto;position:static;border-right:0;border-bottom:1px solid var(--border);padding:12px}.nav-list{display:flex;gap:6px;overflow-x:auto;padding-bottom:6px}.nav-item{white-space:nowrap;margin-bottom:0}.side-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:8px}.logout-btn{width:auto;padding:7px 12px}main.jg-main{padding:18px 14px}.row-2,.row-3{grid-template-columns:1fr}.ie-sidebar{order:3;width:100%;height:66px;flex-direction:row;border-right:0;border-top:1px solid #E2E8F0;overflow-x:auto;padding:0 .5rem}.ie-main{flex-direction:column}.panel-drawer{position:fixed;bottom:66px;left:0;width:100%;max-height:48vh;z-index:600;border-radius:20px 20px 0 0}.close-panel-mobile{display:block}}
+@media(max-width:740px){.shell.on{display:block}aside.jg-aside{width:auto;height:auto;position:static;border-right:0;border-bottom:1px solid var(--border);padding:12px}.nav-list{display:flex;gap:6px;overflow-x:auto;padding-bottom:6px}.nav-item{white-space:nowrap;margin-bottom:0}.side-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:8px}.logout-btn{width:auto;padding:7px 12px}main.jg-main{padding:14px}.studio-grid{grid-template-columns:1fr}.hdr-status-pill{display:none}.row-2,.row-3{grid-template-columns:1fr}.ie-sidebar{order:3;width:100%;height:66px;flex-direction:row;border-right:0;border-top:1px solid #E2E8F0;overflow-x:auto;padding:0 .5rem}.ie-main{flex-direction:column}.panel-drawer{position:fixed;bottom:66px;left:0;width:100%;max-height:48vh;z-index:600;border-radius:20px 20px 0 0}.close-panel-mobile{display:block}}
 </style>
 </head>
 <body>
@@ -1088,7 +1143,35 @@ th{font-size:12px;text-transform:uppercase;color:var(--muted)}
       <div class="tk-pill"><span class="dot"></span> 24/7 Active</div>
     </div>
   </aside>
-  <main class="jg-main"><div class="alert" id="globalAlert"></div><div id="pageRoot"></div></main>
+  <main class="jg-main">
+    <header class="top-header">
+      <div class="hdr-user">
+        <div class="avatar" id="hdrAvatar">J</div>
+        <div class="u-meta">
+          <div class="u-name" id="hdrName">JavaGoat</div>
+          <div class="u-mail" id="hdrMail"></div>
+        </div>
+      </div>
+      <div class="hdr-actions">
+        <span class="hdr-status-pill"><span class="dot"></span> 24/7 Active</span>
+        <button class="hdr-icon-btn" title="Notifications" onclick="goPage('notifications')">
+          <i class="fas fa-bell"></i>
+          <span class="hdr-nbadge" id="hdrNotifBadge" style="display:none">0</span>
+        </button>
+        <button class="hdr-icon-btn" id="darkModeBtn" title="Toggle Dark Mode" onclick="toggleDarkMode()">
+          <i class="fas fa-moon"></i>
+        </button>
+        <button class="hdr-icon-btn" title="Settings" onclick="goPage('settings')">
+          <i class="fas fa-cog"></i>
+        </button>
+        <button class="hdr-icon-btn" title="Log out" onclick="authOut()">
+          <i class="fas fa-sign-out-alt"></i>
+        </button>
+      </div>
+    </header>
+    <div class="alert" id="globalAlert"></div>
+    <div id="pageRoot"></div>
+  </main>
 </div>
 
 <!-- JAVAGOAT IMAGE EDITOR (YOUR CODE) -->
@@ -1252,12 +1335,17 @@ firebase.initializeApp(FB_CFG);
 const auth = firebase.auth();
 
 const PLATFORMS = {
-  facebook:  { title:'Facebook Page', short:'Facebook', color:'#1877F2', desc:'Post to your Facebook Page with a System User token.', fields:[{k:'page',l:'Page ID',ph:'Numeric Page ID'},{k:'token',l:'System User token',ph:'EAA...',type:'password'}], steps:['Create a Business app at <b>developers.facebook.com</b>.','In <b>business.facebook.com &rarr; Settings &rarr; Users &rarr; System users</b>, add an Admin system user and assign your App and Page.','Generate a never-expiring token with <code>pages_show_list</code>, <code>pages_read_engagement</code>, <code>pages_manage_posts</code>.'] },
-  instagram: { title:'Instagram', short:'Instagram', color:'#E1306C', desc:'Business or Creator account through your Meta app.', fields:[{k:'ig',l:'Instagram Business ID',ph:'178414...'},{k:'token',l:'Access token',ph:'EAA...',type:'password'}], steps:['Link your Instagram Business/Creator account to a Facebook Page.','Use your Meta System User token with <code>instagram_basic</code> and <code>instagram_content_publish</code>. (Image required per post.)'] },
-  twitter:   { title:'X (Twitter)', short:'X', color:'#14171A', desc:'Post via X API v2 using OAuth 1.0a keys.', fields:[{k:'api_key',l:'API Key',ph:'Consumer Key'},{k:'api_secret',l:'API Secret',ph:'Consumer Secret',type:'password'},{k:'access_token',l:'Access Token',ph:'Access Token'},{k:'access_secret',l:'Access Secret',ph:'Access Secret',type:'password'}], steps:['Create an app at <b>developer.x.com</b> with <b>Read and write</b> permissions.','Paste all 4 OAuth 1.0a keys from <b>Keys and tokens</b>.'] },
-  pinterest: { title:'Pinterest', short:'Pinterest', color:'#E60023', desc:'Publish Pins to a board via Pinterest API v5.', fields:[{k:'board_id',l:'Board ID',ph:'Board ID'},{k:'token',l:'Access token',ph:'pina_...',type:'password'}], steps:['Create an app at <b>developers.pinterest.com</b> with <code>boards:read</code> and <code>pins:write</code>.','Paste your Board ID and token. (Image required per Pin.)'] },
-  telegram:  { title:'Telegram', short:'Telegram', color:'#26A5E4', desc:'Post to Telegram channels/groups via Bot API.', fields:[{k:'chat_id',l:'Channel / Chat ID',ph:'@channel or -100...'},{k:'bot_token',l:'Bot Token',ph:'123456:AA...',type:'password'}], steps:['Create a bot via <b>@BotFather</b> and add it as Admin to your channel.'] },
-  linkedin:  { title:'LinkedIn', short:'LinkedIn', color:'#0A66C2', desc:'Share updates and links to LinkedIn via UGC API.', fields:[{k:'author_urn',l:'Person ID or Organization URN',ph:'urn:li:person:xxxx'},{k:'token',l:'OAuth Access Token',ph:'AQ...',type:'password'}], steps:['Create an app in LinkedIn Developer Portal with <b>Share on LinkedIn</b>.','Paste your Author URN and OAuth token with <code>w_member_social</code>.'] }
+  facebook:    { title:'Facebook Page', short:'Facebook', color:'#1877F2', desc:'Post to your Facebook Page with a System User token.', fields:[{k:'page',l:'Page ID',ph:'Numeric Page ID'},{k:'token',l:'System User token',ph:'EAA...',type:'password'}], steps:['Create a Business app at <b>developers.facebook.com</b>.','In <b>business.facebook.com &rarr; Settings &rarr; Users &rarr; System users</b>, add an Admin system user and assign your App and Page.','Generate a never-expiring token with <code>pages_show_list</code>, <code>pages_read_engagement</code>, <code>pages_manage_posts</code>.'] },
+  instagram:   { title:'Instagram', short:'Instagram', color:'#E1306C', desc:'Business or Creator account through your Meta app.', fields:[{k:'ig',l:'Instagram Business ID',ph:'178414...'},{k:'token',l:'Access token',ph:'EAA...',type:'password'}], steps:['Link your Instagram Business/Creator account to a Facebook Page.','Use your Meta System User token with <code>instagram_basic</code> and <code>instagram_content_publish</code>. (Image required per post.)'] },
+  twitter:     { title:'X (Twitter)', short:'X', color:'#14171A', desc:'Post via X API v2 using OAuth 1.0a keys.', fields:[{k:'api_key',l:'API Key',ph:'Consumer Key'},{k:'api_secret',l:'API Secret',ph:'Consumer Secret',type:'password'},{k:'access_token',l:'Access Token',ph:'Access Token'},{k:'access_secret',l:'Access Secret',ph:'Access Secret',type:'password'}], steps:['Create an app at <b>developer.x.com</b> with <b>Read and write</b> permissions.','Paste all 4 OAuth 1.0a keys from <b>Keys and tokens</b>.'] },
+  threads:     { title:'Threads', short:'Threads', color:'#111111', desc:'Your Threads profile, through your own Meta app.', fields:[{k:'user_id',l:'Threads User ID',ph:'123456789...'},{k:'token',l:'Threads Access Token',ph:'THQ...',type:'password'}], steps:['Enable <b>Threads API</b> in your Meta app dashboard at <b>developers.facebook.com</b>.','Generate a token with <code>threads_basic</code> and <code>threads_content_publish</code> permissions.'] },
+  pinterest:   { title:'Pinterest', short:'Pinterest', color:'#E60023', desc:'Publish Pins to a board via Pinterest API v5.', fields:[{k:'board_id',l:'Board ID',ph:'Board ID'},{k:'token',l:'Access token',ph:'pina_...',type:'password'}], steps:['Create an app at <b>developers.pinterest.com</b> with <code>boards:read</code> and <code>pins:write</code>.','Paste your Board ID and token. (Image required per Pin.)'] },
+  telegram:    { title:'Telegram', short:'Telegram', color:'#26A5E4', desc:'Post to Telegram channels/groups via Bot API.', fields:[{k:'chat_id',l:'Channel / Chat ID',ph:'@channel or -100...'},{k:'bot_token',l:'Bot Token',ph:'123456:AA...',type:'password'}], steps:['Create a bot via <b>@BotFather</b> and add it as Admin to your channel.'] },
+  tiktok:      { title:'TikTok', short:'TikTok', color:'#0f172a', desc:'Post straight to your TikTok profile with Content Posting API.', fields:[{k:'open_id',l:'TikTok Handle / Open ID',ph:'@username'},{k:'token',l:'Access Token',ph:'act....',type:'password'}], steps:['Register your app on <b>developers.tiktok.com</b> with <b>Content Posting API</b> (<code>video.publish</code>).','Paste your OAuth Access Token to send posts & videos directly.'] },
+  youtube:     { title:'YouTube', short:'YouTube', color:'#FF0000', desc:'Your videos go to your YouTube channel as Shorts.', fields:[{k:'channel_id',l:'Channel Handle / ID',ph:'@channel or UC...'},{k:'token',l:'OAuth Access Token',ph:'ya29....',type:'password'}], steps:['Enable <b>YouTube Data API v3</b> in Google Cloud Console.','Authorize with <code>youtube.upload</code> scope and paste your OAuth token.'] },
+  dailymotion: { title:'Dailymotion', short:'Dailymotion', color:'#0066DC', desc:'Your videos go to your Dailymotion channel.', fields:[{k:'channel',l:'Channel Handle',ph:'mychannel'},{k:'token',l:'Access Token',ph:'OAuth Token',type:'password'}], steps:['Create an API key in <b>Dailymotion Studio &rarr; Partner HQ</b>.','Authenticate with <code>manage_videos</code> permission and paste your token.'] },
+  bluesky:     { title:'Bluesky', short:'Bluesky', color:'#0285FF', desc:'Post with one app password. No developer app, no review.', fields:[{k:'handle',l:'Bluesky Handle',ph:'name.bsky.social'},{k:'app_password',l:'App Password',ph:'xxxx-xxxx-xxxx-xxxx',type:'password'}], steps:['Open Bluesky <b>Settings &rarr; Privacy and Security &rarr; App Passwords</b>.','Create a new App Password and paste it with your handle.'] },
+  linkedin:    { title:'LinkedIn', short:'LinkedIn', color:'#0A66C2', desc:'Share updates and links to LinkedIn via UGC API.', fields:[{k:'author_urn',l:'Person ID or Organization URN',ph:'urn:li:person:xxxx'},{k:'token',l:'OAuth Access Token',ph:'AQ...',type:'password'}], steps:['Create an app in LinkedIn Developer Portal with <b>Share on LinkedIn</b>.','Paste your Author URN and OAuth token with <code>w_member_social</code>.'] }
 };
 
 function navSvg(name) {
@@ -1268,10 +1356,42 @@ function navSvg(name) {
     auto: {bg:'#f97316', svg:'<path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>'},
     news: {bg:'#dc2626', svg:'<path d="M4 5h16a1 1 0 0 1 1 1v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1z"/><path d="M7 9h6M7 13h10M7 17h10"/>'},
     website: {bg:'#16a34a', svg:'<path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1.5" fill="#fff"/>'},
+    trending: {bg:'#e11d48', svg:'<path d="M23 6l-9.5 9.5-5-5L1 18"/><path d="M17 6h6v6"/>'},
     gemini: {bg:'#0ea5e9', svg:'<path d="M12 3l2.2 6.2L20 12l-5.8 2.8L12 21l-2.2-6.2L4 12l5.8-2.8L12 3z"/>'},
     branding: {bg:'#ec4899', svg:'<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5L5 20"/>'},
+    learn_earn: {bg:'#dc2626', svg:'<polygon points="5 3 19 12 5 21 5 3"/>'},
     posts: {bg:'#3b82f6', svg:'<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>'},
     accounts: {bg:'#475569', svg:'<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>'},
+    prompts_content: {bg:'#ea580c', svg:'<path d="M12 3l2 5 5 2-5 2-2 5-2-5-5-2 5-2 2-5z"/>'},
+    faceless_studio: {bg:'#b91c1c', svg:'<rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 16 12 10 15 10 9"/>'},
+    shorts_generator: {bg:'#dc2626', svg:'<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M10 8l6 4-6 4V8z"/>'},
+    threads_grow: {bg:'#18181b', svg:'<circle cx="12" cy="12" r="9"/><path d="M15 9.5a3 3 0 1 0 0 5v-2.5h-3"/>'},
+    audio_maker: {bg:'#1d4ed8', svg:'<path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/>'},
+    music_scripts: {bg:'#16a34a', svg:'<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>'},
+    video_automation: {bg:'#dc2626', svg:'<rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/>'},
+    shorts_maker: {bg:'#f97316', svg:'<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/>'},
+    pin_affiliate: {bg:'#e11d48', svg:'<circle cx="12" cy="12" r="9"/><path d="M10 17l2-7m0 0a3 3 0 1 1 3-3"/>'},
+    pin_maker: {bg:'#dc2626', svg:'<rect x="5" y="2" width="14" height="20" rx="3"/><path d="M9 8h6M9 12h6"/>'},
+    video_translator: {bg:'#0284c7', svg:'<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/>'},
+    insta_carousel: {bg:'#db2777', svg:'<rect x="4" y="4" width="16" height="16" rx="4"/><circle cx="12" cy="12" r="3.5"/>'},
+    fb_carousel: {bg:'#2563eb', svg:'<rect x="3" y="5" width="14" height="14" rx="3"/><path d="M21 8v8M11 10v6M9 13h4"/>'},
+    blogger: {bg:'#ea580c', svg:'<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M9 9h5a2 2 0 0 1 0 4H9zm0 4h6a2 2 0 0 1 0 4H9z"/>'},
+    news_maker: {bg:'#c026d3', svg:'<path d="M4 5h16v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5z"/><path d="M8 9h8M8 13h8M8 17h5"/>'},
+    quiz_maker: {bg:'#2563eb', svg:'<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 1.5-2.5 2-2.5 3.5M12 17h.01"/>'},
+    bilibili: {bg:'#06b6d4', svg:'<rect x="3" y="6" width="18" height="13" rx="3"/><path d="M8 3l2 3M16 3l-2 3M9 12v2M15 12v2"/>'},
+    pin_blogger: {bg:'#e11d48', svg:'<path d="M12 20h9M4 4h7v16H4zM14 4h6v8h-6z"/>'},
+    emulator_free: {bg:'#0d9488', svg:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'},
+    bee_tiktok: {bg:'#18181b', svg:'<path d="M9 17a4 4 0 1 0 4-4V4a5 5 0 0 0 5 5"/>'},
+    scripts_maker: {bg:'#d97706', svg:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>'},
+    voice_maker: {bg:'#0284c7', svg:'<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/>'},
+    video_editor: {bg:'#dc2626', svg:'<rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 9l5 3-5 3V9z"/>'},
+    wordpress: {bg:'#2563eb', svg:'<circle cx="12" cy="12" r="9"/><path d="M6.5 9.5l3 8 2.5-6 2.5 6 3-8"/>'},
+    traffic_gainer: {bg:'#16a34a', svg:'<path d="M3 20h18M7 16v-4M12 16V8M17 16V5"/>'},
+    pinterest_prompts: {bg:'#be123c', svg:'<circle cx="12" cy="12" r="9"/><path d="M12 7v10M7 12h10"/>'},
+    alpha_blogging: {bg:'#f97316', svg:'<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/>'},
+    keyword_research: {bg:'#0284c7', svg:'<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/>'},
+    aeo_checker: {bg:'#10b981', svg:'<path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/>'},
+    community: {bg:'#0f766e', svg:'<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'},
     notifications: {bg:'#d97706', svg:'<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>'},
     settings: {bg:'#64748b', svg:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'}
   };
@@ -1284,8 +1404,13 @@ function platformSvg(type, size) {
   if (type === 'facebook') return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#1877F2"/><path fill="#fff" d="M26.5 39V25.5h4.5l.7-5.2h-5.2v-3.3c0-1.5.4-2.5 2.6-2.5h2.8V9.8c-.5-.1-2.2-.2-4.1-.2-4 0-6.8 2.5-6.8 7v3.7h-4.6v5.2H21V39h5.5z"/></svg>';
   if (type === 'instagram') return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 48 48"><defs><linearGradient id="igG" x1="0" y1="1" x2="1" y2="0"><stop offset="0%" stop-color="#feda75"/><stop offset="30%" stop-color="#fa7e1e"/><stop offset="65%" stop-color="#d62976"/><stop offset="100%" stop-color="#4f5bd5"/></linearGradient></defs><rect x="2" y="2" width="44" height="44" rx="13" fill="url(#igG)"/><rect x="11" y="11" width="26" height="26" rx="7.5" fill="none" stroke="#fff" stroke-width="2.8"/><circle cx="24" cy="24" r="6" fill="none" stroke="#fff" stroke-width="2.8"/><circle cx="32" cy="16" r="1.8" fill="#fff"/></svg>';
   if (type === 'twitter') return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#14171A"/><path fill="#fff" d="M26.2 21.8L34.7 12h-2l-7.4 8.5L19.4 12h-6.8l8.9 12.8L12.6 35h2l7.8-9 6.2 9h6.8l-9.2-13.2zm-2.8 3.2l-.9-1.3-7.1-10.1h3.1l5.8 8.2.9 1.3 7.5 10.6h-3.1l-6.2-8.7z"/></svg>';
+  if (type === 'threads') return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#111111"/><path fill="none" stroke="#fff" stroke-width="2.7" stroke-linecap="round" d="M31.5 21.5c-.6-5.2-4.1-7.5-7.8-7.5-4.8 0-8.2 3.8-8.2 10s3.4 10 8.5 10c4 0 6.8-2 7.8-5.2M29.2 22.8c-1.1-1.3-2.9-2-4.9-2-2.9 0-4.8 1.6-4.8 3.8 0 2.3 1.9 3.7 4.5 3.7 3 0 5.2-2.1 5.2-5.5z"/></svg>';
   if (type === 'pinterest') return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#E60023"/><path fill="#fff" d="M24.4 12.2c-6.8 0-10.3 4.8-10.3 8.9 0 2.4.9 4.6 2.9 5.4.3.1.6 0 .7-.4l.4-1.5c.1-.4 0-.5-.2-.8-.6-.7-1-1.6-1-2.9 0-3.7 2.8-7 7.2-7 3.9 0 6.1 2.4 6.1 5.6 0 4.2-1.9 7.8-4.7 7.8-1.5 0-2.7-1.3-2.3-2.9.4-1.8 1.3-3.8 1.3-5.1 0-1.2-.6-2.2-1.9-2.2-1.5 0-2.8 1.6-2.8 3.7 0 1.4.5 2.3.5 2.3l-1.9 8c-.5 2.1-.1 4.7 0 5 .1.2.3.2.4.1.2-.2 2.2-2.7 2.9-5.2l1.1-4.3c.5 1 2.1 1.9 3.8 1.9 5 0 8.4-4.5 8.4-10.6 0-4.6-3.9-8.8-10.6-8.8z"/></svg>';
   if (type === 'telegram') return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#26A5E4"/><path fill="#fff" d="M34.2 14.5l-4.2 19.8c-.3 1.4-1.1 1.7-2.3 1.1l-6.3-4.7-3 2.9c-.3.3-.6.6-1.3.6l.5-6.4 11.7-10.6c.5-.5-.1-.7-.8-.3L14.1 26l-6.2-1.9c-1.4-.4-1.4-1.4.3-2l24.2-9.3c1.1-.4 2.1.3 1.8 1.7z"/></svg>';
+  if (type === 'tiktok') return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#0f172a"/><path fill="#25F4EE" d="M27.5 13h3.2c.3 2.4 1.8 4.2 4.3 4.5v3.2c-1.7 0-3.2-.5-4.4-1.4v7.6a6.6 6.6 0 1 1-6.6-6.6c.4 0 .8 0 1.2.1v3.3a3.4 3.4 0 1 0 2.3 3.2V13z"/><path fill="#FE2C55" d="M28.3 13.7h2.4c.3 2.4 1.8 4.2 4.3 4.5v2.4c-1.7 0-3.2-.5-4.4-1.4v7.6a6.2 6.2 0 1 1-5.8-6.2v2.5a3.4 3.4 0 1 0 2.7 3.3V13.7z"/><path fill="#fff" d="M27.9 13.4h2.6c.3 2.3 1.8 4.1 4.1 4.4v2.6c-1.7 0-3.1-.5-4.3-1.4v7.6a6.3 6.3 0 1 1-6.1-6.3c.3 0 .6 0 .9.1v2.7a3.4 3.4 0 1 0 2.8 3.4V13.4z"/></svg>';
+  if (type === 'youtube') return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#FF0000"/><rect x="11" y="15.5" width="26" height="17" rx="5" fill="#fff"/><polygon points="21,19.5 29.5,24 21,28.5" fill="#FF0000"/></svg>';
+  if (type === 'dailymotion') return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#0066DC"/><path fill="#fff" d="M27.6 13v8.4c-1-.9-2.4-1.4-4-1.4-3.7 0-6.6 3-6.6 7s2.8 7 6.5 7c1.7 0 3.1-.6 4.1-1.6V34h3.9V13h-3.9zm-3.4 17.6c-1.9 0-3.3-1.5-3.3-3.6s1.4-3.6 3.3-3.6c2 0 3.4 1.5 3.4 3.6s-1.4 3.6-3.4 3.6z"/></svg>';
+  if (type === 'bluesky') return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#0285FF"/><path fill="#fff" d="M16.4 15.8c2.9 2.2 6 6.6 7.6 9 1.6-2.4 4.7-6.8 7.6-9 2.1-1.6 5.4-2.8 5.4 1 0 .8-.4 6.5-.7 7.4-.9 3.1-4.1 3.9-7 3.4 5 .8 6.3 3.6 3.5 6.4-5.2 5.3-7.5-1.3-8.1-3-.1-.3-.2-.5-.2-.5s-.1.2-.2.5c-.6 1.7-2.9 8.3-8.1 3-2.8-2.8-1.5-5.6 3.5-6.4-2.9.5-6.1-.3-7-3.4-.3-.9-.7-6.6-.7-7.4 0-3.8 3.3-2.6 5.4-1z"/></svg>';
   if (type === 'linkedin') return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 48 48"><rect x="2" y="2" width="44" height="44" rx="12" fill="#0A66C2"/><path fill="#fff" d="M15.5 19.5h4.2V34h-4.2zm2.1-6.8a2.45 2.45 0 1 1 0 4.9 2.45 2.45 0 0 1 0-4.9zM22.4 19.5h4v2h.1c.6-1.1 2-2.3 4.1-2.3 4.4 0 5.2 2.9 5.2 6.7V34h-4.2v-6.9c0-1.6 0-3.7-2.3-3.7s-2.6 1.8-2.6 3.6V34h-4.3V19.5z"/></svg>';
   return '';
 }
@@ -1303,21 +1428,63 @@ function swToggle(id, title, sub, checked, onChangeJs) {
   return '<label class="sw-row"><div><b>' + title + '</b>' + (sub ? '<small>' + sub + '</small>' : '') + '</div><span class="jg-switch"><input type="checkbox" id="' + id + '" ' + (checked ? 'checked' : '') + (onChangeJs ? ' onchange="' + onChangeJs + '"' : '') + '><span class="jg-slider"></span></span></label>';
 }
 
-let APP = null, CUR_PAGE = 'home', AUTO_KIND = '', BULK_ROWS = [], LAST_NEWS = [], SINGLE_IMG_URL = '';
+var APP = null, CUR_PAGE = 'home', AUTO_KIND = '', BULK_ROWS = [], LAST_NEWS = [], SINGLE_IMG_URL = '';
 
 const NAV_ITEMS = [
   { id:'home', label:'Home' },
   { id:'new', label:'New post' },
-  { id:'editor', label:'Image Editor' },
   { id:'auto', label:'Auto post' },
   { id:'website', label:'My website' },
+  { id:'trending', label:'Trending' },
   { id:'gemini', label:'Gemini' },
   { id:'branding', label:'Branding' },
+  { id:'learn_earn', label:'Learn Earn' },
   { id:'posts', label:'Posts' },
   { id:'accounts', label:'Accounts' },
+  { id:'prompts_content', label:'Prompts Content', badge:'NEW' },
+  { id:'faceless_studio', label:'Faceless Studio', badge:'NEW' },
+  { id:'shorts_generator', label:'Shorts Generator', badge:'NEW' },
+  { id:'threads_grow', label:'Threads Grow', badge:'NEW' },
+  { id:'audio_maker', label:'Audio Maker', badge:'NEW' },
+  { id:'music_scripts', label:'Music Scripts', badge:'NEW' },
+  { id:'video_automation', label:'Video automation' },
+  { id:'shorts_maker', label:'Shorts Maker', badge:'NEW' },
+  { id:'pin_affiliate', label:'Pin Affiliate', badge:'NEW' },
+  { id:'pin_maker', label:'Pin Maker', badge:'NEW' },
+  { id:'video_translator', label:'Video Translator', badge:'NEW' },
+  { id:'insta_carousel', label:'Insta Carousel', badge:'NEW' },
+  { id:'fb_carousel', label:'FB Carousel', badge:'NEW' },
+  { id:'blogger', label:'Blogger', badge:'NEW' },
+  { id:'news_maker', label:'News Maker', badge:'NEW' },
+  { id:'quiz_maker', label:'Quiz Maker', badge:'NEW' },
+  { id:'bilibili', label:'Bilibili', badge:'NEW' },
+  { id:'pin_blogger', label:'Pin Blogger', badge:'NEW' },
+  { id:'emulator_free', label:'Emulator Free', badge:'NEW' },
+  { id:'bee_tiktok', label:'Bee TikTok', badge:'NEW' },
+  { id:'scripts_maker', label:'Scripts Maker', badge:'NEW' },
+  { id:'voice_maker', label:'Voice Maker', badge:'NEW' },
+  { id:'video_editor', label:'Video Editor', badge:'NEW' },
+  { id:'wordpress', label:'WordPress', badge:'NEW' },
+  { id:'traffic_gainer', label:'Traffic Gainer', badge:'NEW' },
+  { id:'pinterest_prompts', label:'Pinterest Prompts', badge:'NEW' },
+  { id:'alpha_blogging', label:'Alpha Blogging', badge:'NEW' },
+  { id:'keyword_research', label:'Keyword Research', badge:'NEW' },
+  { id:'aeo_checker', label:'AEO Checker', badge:'NEW' },
+  { id:'editor', label:'Image Editor' },
+  { id:'community', label:'Community', badge:'GROW' },
   { id:'notifications', label:'Notifications' },
   { id:'settings', label:'Settings' }
 ];
+
+function toggleDarkMode() {
+  var on = document.body.classList.toggle('dark');
+  localStorage.setItem('jg_dark', on ? '1' : '0');
+  var btn = document.getElementById('darkModeBtn');
+  if (btn) btn.innerHTML = on ? '<i class="fas fa-sun"></i>' : '<i class="fas fa-moon"></i>';
+}
+if (localStorage.getItem('jg_dark') === '1') {
+  document.body.classList.add('dark');
+}
 
 function esc(s) { return String(s||'').replace(/[&<>"']/g, function(m){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]; }); }
 function flash(msg, isErr) {
@@ -1358,12 +1525,18 @@ auth.onAuthStateChanged(async function(u) {
 async function refreshApp() {
   try {
     var res = await apiCall('bootstrap');
-    if (!res.ok) { flash(res.err || 'Set FIREBASE_SERVICE_ACCOUNT in Vercel Environment Variables.', true); return; }
+    if (!res.ok) { flash(res.err || 'Set FIREBASE_SERVICE_ACCOUNT in Environment Variables.', true); return; }
     APP = res;
     var dn = APP.name || APP.email.split('@')[0] || 'User';
     document.getElementById('uName').textContent = dn;
     document.getElementById('uMail').textContent = APP.email;
     document.getElementById('uAvatar').textContent = dn[0].toUpperCase();
+    var hAv = document.getElementById('hdrAvatar'), hNm = document.getElementById('hdrName'), hMl = document.getElementById('hdrMail'), hNb = document.getElementById('hdrNotifBadge');
+    if (hAv) hAv.textContent = dn[0].toUpperCase();
+    if (hNm) hNm.textContent = dn;
+    if (hMl) hMl.textContent = APP.email;
+    var nc = Object.keys(APP.notifications || {}).length;
+    if (hNb) { hNb.textContent = nc > 9 ? '9+' : String(nc); hNb.style.display = nc > 0 ? 'inline-block' : 'none'; }
     renderNav();
     renderPage();
   } catch (e) { flash(e.message, true); }
@@ -1393,9 +1566,24 @@ function renderNav() {
   document.getElementById('navList').innerHTML = NAV_ITEMS.map(function(n) {
     return '<div class="nav-item' + (CUR_PAGE === n.id ? ' on' : '') + '" onclick="goPage(\\'' + n.id + '\\')">'
       + navSvg(n.id) + '<span>' + n.label + '</span>'
+      + (n.badge ? '<span class="sbadge ' + (n.badge === 'GROW' ? 'grow' : 'new') + '">' + n.badge + '</span>' : '')
       + (n.id === 'notifications' && nc > 0 ? '<span class="nbadge">' + nc + '</span>' : '')
       + '</div>';
   }).join('');
+}
+
+async function retryPost(postId, btn) {
+  if (btn) btn.disabled = true;
+  flash('Retrying post...');
+  var r = await apiCall('retry_post', { id: postId });
+  flash(r.msg || r.err, !r.ok);
+  await refreshApp();
+}
+
+function reusePostById(postId) {
+  var p = APP && APP.posts && APP.posts[postId];
+  if (!p) return;
+  if (window.sendToNewPost) window.sendToNewPost(p.text || '', p.img || '');
 }
 
 function accCheckboxesHtml(prefix) {
@@ -1545,7 +1733,9 @@ async function previewAutoAiPage() {
 
 function renderPage() {
   var root = document.getElementById('pageRoot');
-  var accs = APP.accounts || {}, jobs = APP.jobs || {}, posts = Object.values(APP.posts || {}), queue = APP.queue || {}, keys = APP.gemini || {}, notifs = APP.notifications || {}, brand = APP.branding || {};
+  var accs = APP.accounts || {}, jobs = APP.jobs || {}, posts = Object.values(APP.posts || {}), postEntries = Object.entries(APP.posts || {}), queue = APP.queue || {}, keys = APP.gemini || {}, notifs = APP.notifications || {}, brand = APP.branding || {};
+  if (window.renderStudioPage && window.renderStudioPage(CUR_PAGE)) return;
+
   var d30 = Math.floor(Date.now() / 1000) - 2592000;
   var sent = posts.filter(function(p){ return p.ok && p.ts > d30; }).length;
   var fail = posts.filter(function(p){ return !p.ok && p.ts > d30; }).length;
@@ -1554,27 +1744,89 @@ function renderPage() {
 
   if (CUR_PAGE === 'home') {
     var dn = APP.name || APP.email.split('@')[0] || 'User';
-    var platHtml = Object.entries(PLATFORMS).map(function(e) {
-      var t = e[0], info = e[1];
-      var cnt = Object.values(accs).filter(function(a){ return a.type === t; }).length;
-      return '<div class="card plat-card" style="--pc:' + info.color + '"><span class="plat-pill' + (cnt ? ' ok' : '') + '">' + (cnt ? cnt + ' added' : 'Not added') + '</span><div class="plat-top">' + platformSvg(t, 44) + '<div><h3>' + esc(info.title) + '</h3><p>' + esc(info.desc) + '</p></div></div><div class="plat-foot"><button class="btn sm" onclick="goPage(\\'accounts\\');setTimeout(function(){openAccForm(\\'' + t + '\\');},30)">' + (cnt ? 'Manage &rarr;' : 'Add &rarr;') + '</button></div></div>';
+    var badAcc = Object.values(accs).find(function(a){ return a.lastOk === false; });
+    var latestFail = postEntries.slice().reverse().find(function(p){ return !p[1].ok; });
+    var alertBanner = '';
+    if (badAcc) {
+      alertBanner = '<div class="health-banner"><div><i class="fas fa-exclamation-circle"></i> <b>' + esc(badAcc.name) + '</b> has a problem: ' + esc(badAcc.lastErr || 'Account needs attention') + '. <a href="javascript:goPage(\\'accounts\\')" class="lnk" style="color:#991b1b;text-decoration:underline">Open accounts</a></div></div>';
+    } else if (latestFail) {
+      alertBanner = '<div class="health-banner"><div><i class="fas fa-exclamation-circle"></i> <b>' + esc(latestFail[1].acc || 'Account') + '</b> failed a recent post: ' + esc(latestFail[1].err || 'Check credentials') + '. <a href="javascript:goPage(\\'accounts\\')" class="lnk" style="color:#991b1b;text-decoration:underline">Open accounts</a></div></div>';
+    }
+
+    var studiosHtml = (window.STUDIO_CARDS || []).map(function(c){
+      return '<div class="studio-card" onclick="openStudioCard(\\'' + esc(c.id) + '\\')">'
+        + (c.badge ? '<span class="st-badge ' + (c.badge === 'GROW' ? 'grow' : 'new') + '">' + c.badge + '</span>' : '')
+        + navSvg(c.ico)
+        + '<div><h3>' + esc(c.title) + '</h3><p>' + esc(c.desc) + '</p></div></div>';
     }).join('');
 
-    root.innerHTML = '<div class="top-bar"><div><h1>Hi ' + esc(dn) + '</h1><div class="mu">Here is how your 24/7 posts are doing.</div></div><button class="btn" onclick="goPage(\\'new\\')">+ New post</button></div>'
+    var commList = Object.entries(APP.community || {}).sort(function(a,b){ return (b[1].ts||0)-(a[1].ts||0); }).slice(0, 3);
+    var commHtml = commList.length ? '<div class="grid-3">' + commList.map(function(pair){
+      var p = pair[1], repCnt = Object.keys(p.replies || {}).length;
+      return '<div class="comm-mini-card" onclick="goPage(\\'community\\')">'
+        + '<div style="display:flex;align-items:center;gap:8px"><span class="avatar" style="width:26px;height:26px;font-size:11px">' + esc((p.author||'U')[0].toUpperCase()) + '</span><div><b style="font-size:12.5px">' + esc(p.author||'Creator') + '</b><div class="mu" style="font-size:11px">' + (window.timeAgo ? window.timeAgo(p.ts) : '') + '</div></div></div>'
+        + '<div style="font-weight:700;font-size:13.5px">' + esc((p.title||p.body||'').slice(0,60)) + '</div>'
+        + '<div class="mu" style="font-size:11.5px;margin-top:auto;display:flex;justify-content:space-between"><span>&#128172; ' + repCnt + ' &nbsp; &#10084; ' + (p.likes||0) + '</span><span class="lnk">Read &rarr;</span></div></div>';
+    }).join('') + '</div>' : '<p class="mu" style="margin:0;font-size:13px">No community discussions yet — start the first thread!</p>';
+
+    var platHtml = Object.entries(PLATFORMS).map(function(e) {
+      var t = e[0], info = e[1];
+      var matching = Object.values(accs).filter(function(a){ return a.type === t; });
+      var cnt = matching.length;
+      var hasErr = matching.some(function(a){ return a.lastOk === false; });
+      var pillCls = hasErr ? ' st-err' : (cnt ? ' ok' : '');
+      var pillTxt = hasErr ? '&#9679; Fix needed' : (cnt ? '&#9679; ' + cnt + ' added' : 'Not added');
+      return '<div class="card plat-card" style="--pc:' + info.color + '"><span class="plat-pill' + pillCls + '">' + pillTxt + '</span><div class="plat-top">' + platformSvg(t, 44) + '<div><h3>' + esc(info.title) + '</h3><p>' + esc(info.desc) + '</p></div></div><div class="plat-foot"><button class="btn sm" onclick="goPage(\\'accounts\\');setTimeout(function(){openAccForm(\\'' + t + '\\');},30)">' + (cnt ? 'Open &rarr;' : 'Add &rarr;') + '</button></div></div>';
+    }).join('');
+
+    var qItems = Object.entries(queue).filter(function(q){ return (q[1].status||'waiting')==='waiting'; }).slice(0, 3);
+    var comingHtml = qItems.length ? qItems.map(function(q){
+      return '<div class="card" style="padding:12px 16px;display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><div><b>' + new Date((q[1].runAt||0)*1000).toLocaleString() + '</b><div class="mu" style="font-size:12.5px">' + esc((q[1].text||'').slice(0,95)) + '</div></div><button class="btn sm ghost" onclick="delItem(\\'queue\\',\\'' + esc(q[0]) + '\\')">Cancel</button></div>';
+    }).join('') : '<div class="card" style="padding:14px 18px;font-size:13.5px">Nothing waiting. <a href="javascript:goPage(\\'new\\')" class="lnk" style="text-decoration:underline">Plan a post</a></div>';
+
+    var revPosts = postEntries.slice().reverse().slice(0, 6);
+    var latestHtml = revPosts.length ? revPosts.map(function(pair){
+      var pid = pair[0], x = pair[1];
+      return '<div class="latest-post-card">'
+        + '<div class="lp-acc-pill">' + esc(x.acc || 'Account') + '</div>'
+        + '<div style="display:flex;align-items:center;gap:12px">'
+        + accAvatar(x, 38)
+        + '<div style="flex:1;min-width:0"><div style="font-weight:700;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc((x.text||'').split('\\n')[0].slice(0,90) || '(Photo/Media post)') + '</div>'
+        + (!x.ok && x.err ? '<div style="font-size:11.5px;color:#b91c1c;margin-top:2px">' + esc(x.err.slice(0,110)) + '</div>' : '')
+        + '</div>'
+        + '<div style="display:flex;gap:6px;flex-shrink:0">'
+        + (!x.ok ? '<button class="btn sm" onclick="retryPost(\\'' + esc(pid) + '\\',this)">Retry</button>' : '')
+        + '<button class="btn sm ghost" title="Edit / Reuse in Composer" onclick="reusePostById(\\'' + esc(pid) + '\\')"><i class="fas fa-pen"></i></button>'
+        + '</div></div>'
+        + '<div style="margin-top:8px"><span class="st-pill ' + (x.ok ? 'st-ok' : 'st-err') + '">' + (x.ok ? 'Sent ' : 'Failed ') + (window.timeAgo ? window.timeAgo(x.ts) : '') + '</span></div></div>';
+    }).join('') : '<div class="card empty-box"><p class="mu" style="margin:0">No posts published yet.</p></div>';
+
+    var curGeo = (window.STUDIO_STATE_REF && window.STUDIO_STATE_REF.trendingGeo) || 'BD';
+    root.innerHTML = '<div class="top-bar"><div><h1>Hi ' + esc(dn) + '</h1><div class="mu">Here is how your posts are doing.</div></div><button class="btn" onclick="goPage(\\'new\\')">+ New post</button></div>'
+      + alertBanner
       + '<div class="grid-4">'
       + '<div class="card stat-card"><div class="stat-ico">&#128279;</div><div><div class="stat-num">' + Object.keys(accs).length + '</div><div class="stat-lbl">Accounts added</div></div></div>'
       + '<div class="card stat-card"><div class="stat-ico">&#9201;</div><div><div class="stat-num">' + wait + '</div><div class="stat-lbl">Posts waiting (' + activeJobs + ' auto)</div></div></div>'
       + '<div class="card stat-card"><div class="stat-ico">&#9992;</div><div><div class="stat-num">' + sent + '</div><div class="stat-lbl">Sent, last 30 days</div></div></div>'
       + '<div class="card stat-card"><div class="stat-ico">&#9888;</div><div><div class="stat-num">' + fail + '</div><div class="stat-lbl">Failed, last 30 days</div></div></div>'
       + '</div>'
-      + '<div class="grid-4">'
-      + '<div class="card action-card" onclick="goPage(\\'new\\')">' + navSvg('new') + '<div><h3>New post</h3><p>Image Editor, URL or AI draft</p></div></div>'
-      + '<div class="card action-card" onclick="goPage(\\'new\\');setTimeout(function(){switchNewTab(\\'bulk\\');},30)">' + navSvg('posts') + '<div><h3>Bulk Schedule (10)</h3><p>Upload & schedule up to 10 posts</p></div></div>'
-      + '<div class="card action-card" onclick="openAutoPage(\\'news\\')">' + navSvg('news') + '<div><h3>Auto News + Brand</h3><p>Sports, World, Health, AI, Coding</p></div></div>'
-      + '<div class="card action-card" onclick="openAutoPage(\\'ai\\')">' + navSvg('auto') + '<div><h3>AI writes for me</h3><p>Fresh branded posts 24/7</p></div></div>'
-      + '</div>'
+      + '<div class="studio-grid">' + studiosHtml + '</div>'
+      + '<div class="card" style="margin-bottom:20px"><div class="sec-head" style="margin-top:0"><div><h2 style="margin:0">From the community</h2><div class="mu" style="font-size:12.5px">What other creators are talking about</div></div><button class="btn sm ghost" onclick="goPage(\\'community\\')">Open community &rarr;</button></div>' + commHtml + '</div>'
       + '<div class="sec-head"><h2>Your social accounts</h2><a href="javascript:goPage(\\'accounts\\')" class="lnk" style="font-size:13.5px;text-decoration:none">See all &rarr;</a></div>'
-      + '<div class="grid-3">' + platHtml + '</div>';
+      + '<div class="grid-3">' + platHtml + '</div>'
+      + '<div class="card" style="margin:8px 0 20px"><div class="sec-head" style="margin-top:0"><div style="display:flex;align-items:center;gap:10px">' + navSvg('trending') + '<div><h2 style="margin:0">Trending now</h2><div class="mu" style="font-size:12px">What people search today — click any topic to write a post</div></div></div><div style="display:flex;align-items:center;gap:8px"><select id="homeTrGeo" style="width:auto;padding:5px 10px;font-size:12px" onchange="loadTrendingData(this.value,\\'homeTrendingBox\\')">'
+      + [['BD','BD'],['US','US'],['IN','IN'],['GB','GB'],['PK','PK']].map(function(g){ return '<option value="' + g[0] + '" ' + (curGeo===g[0]?'selected':'') + '>' + g[1] + '</option>'; }).join('')
+      + '</select><a href="javascript:goPage(\\'trending\\')" class="lnk" style="font-size:13px;text-decoration:none">See all &rarr;</a></div></div><div id="homeTrendingBox"></div></div>'
+      + '<div class="sec-head"><h2>Coming up</h2><a href="javascript:goPage(\\'posts\\')" class="lnk" style="font-size:13.5px;text-decoration:none">All posts &rarr;</a></div>'
+      + '<div style="margin-bottom:20px">' + comingHtml + '</div>'
+      + '<div class="sec-head"><h2>Latest posts</h2><a href="javascript:goPage(\\'posts\\')" class="lnk" style="font-size:13.5px;text-decoration:none">All posts &rarr;</a></div>'
+      + latestHtml;
+
+    if (window.STUDIO_STATE_REF && window.STUDIO_STATE_REF.trendingItems && window.STUDIO_STATE_REF.trendingItems.length) {
+      window.renderHomeTrendingBox();
+    } else if (window.loadTrendingData) {
+      window.loadTrendingData(curGeo, 'homeTrendingBox');
+    }
     return;
   }
 
@@ -1662,25 +1914,29 @@ function renderPage() {
   }
 
   if (CUR_PAGE === 'posts') {
-    var rev = posts.slice().reverse(), qList = Object.entries(queue);
+    var rev = postEntries.slice().reverse(), qList = Object.entries(queue);
     root.innerHTML = '<div class="top-bar"><div><h1>Posts</h1><div class="mu">24/7 Queue (' + qList.length + ' waiting) &amp; Published History.</div></div></div>'
       + '<div class="card tbl-wrap" style="margin-bottom:16px"><h3 style="margin-top:0">Waiting 24/7 Queue (' + qList.length + ')</h3>'
       + (qList.length ? '<table><tr><th>Scheduled</th><th>Post</th><th>Action</th></tr>' + qList.map(function(p){ return '<tr><td>' + new Date((p[1].runAt||0)*1000).toLocaleString() + '</td><td>' + (p[1].img ? '<img src="' + esc(p[1].img) + '" style="width:40px;height:40px;object-fit:cover;border-radius:6px;vertical-align:middle;margin-right:8px">' : '') + esc((p[1].text||'').slice(0,110)) + '</td><td><button class="btn sm ghost" onclick="delItem(\\'queue\\',\\'' + esc(p[0]) + '\\')">Cancel</button></td></tr>'; }).join('') + '</table>' : '<p class="mu">No scheduled posts waiting.</p>') + '</div>'
       + '<div class="card tbl-wrap"><h3 style="margin-top:0">Published History</h3>'
-      + (rev.length ? '<table><tr><th>When</th><th>Account</th><th>Post</th><th>Status</th></tr>' + rev.slice(0,50).map(function(x){ return '<tr><td>' + new Date((x.ts||0)*1000).toLocaleString() + '</td><td><div style="display:flex;align-items:center;gap:8px">' + accAvatar(x, 24) + '<span>' + esc(x.acc) + '</span></div></td><td>' + esc((x.text||'').slice(0,110)) + (!x.ok && x.err ? '<div style="color:#b91c1c;font-size:12px">Error: ' + esc(x.err) + '</div>' : '') + '</td><td><span class="st-pill ' + (x.ok ? 'st-ok' : 'st-err') + '">' + (x.ok ? 'Sent' : 'Failed') + '</span></td></tr>'; }).join('') + '</table>' : '<p class="mu">No posts yet.</p>') + '</div>';
+      + (rev.length ? '<table><tr><th>When</th><th>Account</th><th>Post</th><th>Status</th><th>Action</th></tr>' + rev.slice(0,50).map(function(pair){ var pid = pair[0], x = pair[1]; return '<tr><td>' + new Date((x.ts||0)*1000).toLocaleString() + '</td><td><div style="display:flex;align-items:center;gap:8px">' + accAvatar(x, 24) + '<span>' + esc(x.acc) + '</span></div></td><td>' + esc((x.text||'').slice(0,110)) + (!x.ok && x.err ? '<div style="color:#b91c1c;font-size:12px">Error: ' + esc(x.err) + '</div>' : '') + '</td><td><span class="st-pill ' + (x.ok ? 'st-ok' : 'st-err') + '">' + (x.ok ? 'Sent' : 'Failed') + '</span></td><td><div style="display:flex;gap:6px">' + (!x.ok ? '<button class="btn sm" onclick="retryPost(\\'' + esc(pid) + '\\',this)">Retry</button>' : '') + '<button class="btn sm ghost" onclick="reusePostById(\\'' + esc(pid) + '\\')">Reuse</button></div></td></tr>'; }).join('') + '</table>' : '<p class="mu">No posts yet.</p>') + '</div>';
     return;
   }
 
   if (CUR_PAGE === 'accounts') {
-    root.innerHTML = '<div class="top-bar"><div><h1>Accounts</h1><div class="mu">Pick a platform to connect.</div></div></div>'
+    root.innerHTML = '<div class="top-bar"><div><h1>Accounts</h1><div class="mu">Pick from all 11 supported social platforms to connect.</div></div></div>'
       + '<div class="grid-3">' + Object.entries(PLATFORMS).map(function(p){
-        var t = p[0], info = p[1], cnt = Object.values(accs).filter(function(a){ return a.type === t; }).length;
-        return '<div class="card plat-card" style="--pc:' + info.color + '"><span class="plat-pill' + (cnt ? ' ok' : '') + '">' + (cnt ? cnt + ' added' : 'Not added') + '</span><div class="plat-top">' + platformSvg(t, 44) + '<div><h3>' + esc(info.title) + '</h3><p>' + esc(info.desc) + '</p></div></div><div class="plat-foot"><button class="btn sm" onclick="openAccForm(\\'' + t + '\\')">' + (cnt ? 'Manage &rarr;' : 'Add &rarr;') + '</button></div></div>';
+        var t = p[0], info = p[1];
+        var matching = Object.values(accs).filter(function(a){ return a.type === t; });
+        var cnt = matching.length, hasErr = matching.some(function(a){ return a.lastOk === false; });
+        return '<div class="card plat-card" style="--pc:' + info.color + '"><span class="plat-pill' + (hasErr ? ' st-err' : (cnt ? ' ok' : '')) + '">' + (hasErr ? '&#9679; Fix needed' : (cnt ? cnt + ' added' : 'Not added')) + '</span><div class="plat-top">' + platformSvg(t, 44) + '<div><h3>' + esc(info.title) + '</h3><p>' + esc(info.desc) + '</p></div></div><div class="plat-foot"><button class="btn sm" onclick="openAccForm(\\'' + t + '\\')">' + (cnt ? 'Open &rarr;' : 'Add &rarr;') + '</button></div></div>';
       }).join('') + '</div>'
       + '<div id="accFormBox"></div><div class="sec-head"><h2>Connected accounts</h2></div><div class="grid-3">'
       + Object.entries(accs).map(function(p){
         var aid = p[0], a = p[1];
-        return '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div style="display:flex;align-items:center;gap:10px">' + accAvatar(a, 36) + '<div><b>' + esc(a.name) + '</b><div class="mu" style="font-size:12px">' + esc((PLATFORMS[a.type]&&PLATFORMS[a.type].title)||a.type) + '</div></div></div><div style="display:flex;gap:6px"><button class="btn sm" onclick="testAcc(\\'' + esc(aid) + '\\',this)">Test</button><button class="btn sm ghost" onclick="delItem(\\'accounts\\',\\'' + esc(aid) + '\\')">Remove</button></div></div><div id="ta_' + esc(aid) + '" class="mu" style="font-size:12px;margin-top:6px"></div></div>';
+        return '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div style="display:flex;align-items:center;gap:10px">' + accAvatar(a, 36) + '<div><b>' + esc(a.name) + '</b><div class="mu" style="font-size:12px">' + esc((PLATFORMS[a.type]&&PLATFORMS[a.type].title)||a.type) + (a.lastOk === false ? ' <span class="st-pill st-err">Fix needed</span>' : '') + '</div></div></div><div style="display:flex;gap:6px"><button class="btn sm" onclick="testAcc(\\'' + esc(aid) + '\\',this)">Test</button><button class="btn sm ghost" onclick="delItem(\\'accounts\\',\\'' + esc(aid) + '\\')">Remove</button></div></div>'
+          + (a.lastOk === false && a.lastErr ? '<div style="color:#b91c1c;font-size:12px;margin-top:6px">' + esc(a.lastErr) + '</div>' : '')
+          + '<div id="ta_' + esc(aid) + '" class="mu" style="font-size:12px;margin-top:6px"></div></div>';
       }).join('') + '</div>';
     return;
   }
@@ -1694,7 +1950,7 @@ function renderPage() {
 
   if (CUR_PAGE === 'settings') {
     var tzs = ['Asia/Kathmandu','UTC','Asia/Kolkata','Asia/Karachi','Asia/Dhaka','Asia/Dubai','Europe/London','America/New_York','America/Los_Angeles'];
-    root.innerHTML = '<div class="top-bar"><div><h1>Settings &amp; 24/7 </h1><div class="mu">Timezone, Image Editor AI keys, and 24/7 Vercel schedule.</div></div></div><div class="grid-2-eq"><div class="card"><div class="form-sec-head"><span class="form-sec-num">01</span><h3>Timezone &amp; Editor Keys</h3></div><label class="fl" style="margin-top:0">Timezone</label><select id="tzSel">' + tzs.map(function(t){ return '<option value="' + t + '" ' + (APP.tz===t?'selected':'') + '>' + t + '</option>'; }).join('') + '</select><button class="btn" style="margin-top:12px" onclick="saveSettings()">Save Timezone</button>'
+    root.innerHTML = '<div class="top-bar"><div><h1>Settings &amp; 24/7 </h1><div class="mu">Timezone, Image Editor AI keys, and 24/7 cron schedule.</div></div></div><div class="grid-2-eq"><div class="card"><div class="form-sec-head"><span class="form-sec-num">01</span><h3>Timezone &amp; Editor Keys</h3></div><label class="fl" style="margin-top:0">Timezone</label><select id="tzSel">' + tzs.map(function(t){ return '<option value="' + t + '" ' + (APP.tz===t?'selected':'') + '>' + t + '</option>'; }).join('') + '</select><button class="btn" style="margin-top:12px" onclick="saveSettings()">Save Timezone</button>'
       + '<label class="fl" style="margin-top:20px">Hugging Face Token (Optional)</label><input type="password" id="hfTokIn" value="' + esc(localStorage.getItem('jg_hf_token')||'') + '" placeholder="hf_..."><label class="fl">Remove.bg API Key (Optional)</label><input type="password" id="rbgKeyIn" value="' + esc(localStorage.getItem('jg_rbg_key')||'') + '" placeholder="Remove.bg key"><button class="btn sm ghost" style="margin-top:10px" onclick="localStorage.setItem(\\'jg_hf_token\\',document.getElementById(\\'hfTokIn\\').value.trim());localStorage.setItem(\\'jg_rbg_key\\',document.getElementById(\\'rbgKeyIn\\').value.trim());flash(\\'Editor AI keys saved.\\')">Save Editor Keys</button></div>'
       + '<div class="card"><div class="form-sec-head"><span class="form-sec-num">02</span><h3>24/7 Background Cron</h3></div><p class="mu" style="font-size:13px">Point free <b>cron-job.org</b> (every 5 minutes) to:</p><code style="display:block;padding:10px;word-break:break-all;margin:8px 0">' + esc(location.origin + '/api/cron?secret=YOUR_CRON_SECRET') + '</code><button class="btn" onclick="runCronNow()">Run My 24/7 Schedule Now</button><div id="cronOut" class="mu" style="font-size:13px;margin-top:10px"></div></div></div>';
   }
@@ -2284,7 +2540,12 @@ function restoreHistory() {
   });
   selectObject(null); updateLayersList(); render();
 }
+if (document.body.classList.contains('dark')) {
+  var dbBtn = document.getElementById('darkModeBtn');
+  if (dbBtn) dbBtn.innerHTML = '<i class="fas fa-sun"></i>';
+}
 </script>
+<script src="/studios.js"></script>
 </body>
 </html>`;
 
@@ -2294,7 +2555,8 @@ app.get('/', (req, res) => {
 });
 
 if (require.main === module) {
-  app.listen(process.env.PORT || 3000, () => console.log('JavaGoat running'));
+  const port = Number(process.env.PORT) || 3000;
+  app.listen(port, '0.0.0.0', () => console.log(`JavaGoat running on http://0.0.0.0:${port}`));
 }
 
 module.exports = app;
