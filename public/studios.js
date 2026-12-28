@@ -246,6 +246,12 @@
     return sites.map(function (p) { return '<option value="' + esc(p[0]) + '">' + esc(p[1].name || p[1].url) + '</option>'; }).join('');
   }
 
+  function blgSiteOptions() {
+    var blogs = Object.entries((APP && APP.bloggerBlogs) || {});
+    if (!blogs.length) return '<option value="">No Blogger blog connected (connect in Blogger page)</option>';
+    return blogs.map(function (p) { return '<option value="' + esc(p[0]) + '">' + esc(p[1].name || p[1].url || ('Blog ' + p[0])) + '</option>'; }).join('');
+  }
+
   function renderArticleResult(r, out, defaultTitle) {
     var d = r.data || {};
     STUDIO_STATE.lastArticle = {
@@ -269,9 +275,12 @@
       + (art.labels && art.labels.length ? '<div style="margin-bottom:10px">' + art.labels.map(function (t) { return '<span class="st-pill st-wait" style="margin-right:5px">' + esc(t) + '</span>'; }).join('') + '</div>' : '')
       + '<div class="article-preview" style="background:#faf6ec;padding:16px;border-radius:14px;border:1px solid var(--border);line-height:1.6">' + art.html + '</div>'
       + '<div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);display:flex;gap:10px;flex-wrap:wrap;align-items:center">'
-      + '<select id="artWpSel" style="flex:1;min-width:200px">' + wpSiteOptions() + '</select>'
+      + '<select id="artWpSel" style="flex:1;min-width:190px">' + wpSiteOptions() + '</select>'
       + '<button class="btn sm" onclick="publishLastArticleToWp(\'draft\')">Save WP Draft</button>'
       + '<button class="btn sm dark" onclick="publishLastArticleToWp(\'publish\')">Publish to WordPress</button>'
+      + '</div>'
+      + '<div style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">'
+      + '<select id="artBlgSel" style="flex:1;min-width:190px">' + blgSiteOptions() + '</select>'
       + '<button class="btn sm ghost" onclick="publishLastArticleToBlogger()">Publish to Blogger</button>'
       + '</div></div>';
   }
@@ -287,14 +296,14 @@
 
   window.publishLastArticleToBlogger = async function () {
     if (!STUDIO_STATE.lastArticle) return;
-    var blogId = localStorage.getItem('jg_blogger_id') || '';
-    var token = localStorage.getItem('jg_blogger_tok') || '';
-    if (!blogId || !token) {
-      flash('Enter your Blogger Blog ID & OAuth Token in the Blogger page (or copy the HTML directly).', true);
+    var blogKey = document.getElementById('artBlgSel') ? document.getElementById('artBlgSel').value : '';
+    if (!blogKey) {
+      flash('Connect your blog in the Blogger page first (or click Copy HTML above).', true);
       return;
     }
     flash('Publishing to Blogger...');
-    var r = await apiCall('blogger_publish', { blogId: blogId, token: token, post: STUDIO_STATE.lastArticle });
+    var r = await apiCall('blogger_publish', { blogKey: blogKey, token: window.GMAIL_BLOGGER_TOKEN || '', post: STUDIO_STATE.lastArticle });
+    if (r && r.apiDisabledUrl) window.BLOGGER_DISABLED_URL = r.apiDisabledUrl;
     flash(r.msg || r.err, !r.ok);
   };
 
@@ -1290,7 +1299,7 @@
   };
 
   window.delWpSite = async function (id) {
-    if (!confirm('Remove this WordPress site?')) return;
+    if (!(await jgConfirm('Remove this WordPress site?', 'Remove WordPress Site'))) return;
     await apiCall('delete_item', { col: 'wpSites', id: id });
     await refreshApp();
   };
@@ -1473,14 +1482,29 @@
     if (el) el.style.display = el.style.display === 'none' ? 'block' : 'none';
   };
 
+  window.connectBloggerByUrl = async function () {
+    var url = val('blgUrlIn').trim();
+    if (!url) { flash('Enter your Blogspot or Blogger URL (e.g. https://myblog.blogspot.com).', true); return; }
+    flash('Connecting blog URL...');
+    var r = await apiCall('blogger_connect_url', { url: url, token: window.GMAIL_BLOGGER_TOKEN || '' });
+    flash(r.msg || r.err, !r.ok);
+    if (r.ok) {
+      var inp = document.getElementById('blgUrlIn');
+      if (inp) inp.value = '';
+      await refreshApp();
+    }
+  };
+
   window.connectManualBlogger = async function () {
     var urlOrId = val('blgManId').trim();
     var token = val('blgManTok').trim();
-    if (!urlOrId || !token) { flash('Enter your Blog ID/URL and Google OAuth token.', true); return; }
+    if (!urlOrId) { flash('Enter your Blogspot URL (e.g. https://myblog.blogspot.com) or numeric Blog ID.', true); return; }
     flash('Connecting Blogger blog...');
     var r = await apiCall('blogger_connect_manual', { urlOrId: urlOrId, token: token });
+    if (r && r.apiDisabledUrl) window.BLOGGER_DISABLED_URL = r.apiDisabledUrl;
     flash(r.msg || r.err, !r.ok);
     if (r.ok) await refreshApp();
+    else if (r && r.apiDisabledUrl) renderPage();
   };
 
   window.setBlgMode = function (mode) {
@@ -1586,18 +1610,32 @@
       status: 'publish',
       bloggerAccessToken: window.GMAIL_BLOGGER_TOKEN || '',
     });
+    var art = r.article || {};
+    if (art.html) window._lastBlgDraftHtml = art.html;
+    if (r.apiDisabledUrl) window.BLOGGER_DISABLED_URL = r.apiDisabledUrl;
     if (!r.ok) {
-      out.innerHTML = '<div class="card" style="border-color:#fca5a5;background:#fef2f2;color:#991b1b"><b>Publish failed:</b> ' + esc(r.err || 'Error') + '</div>';
-      flash(r.err || 'Publish failed', true);
+      out.innerHTML = '<div class="card" style="border-color:#fca5a5;background:#fef2f2;color:#991b1b">'
+        + '<div style="margin-bottom:8px"><b>Auto-publish note:</b> ' + esc(r.err || 'Error') + '</div>'
+        + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:' + (art.html ? '12px' : '0') + '">'
+        + (r.apiDisabledUrl ? '<a href="' + esc(r.apiDisabledUrl) + '" target="_blank" rel="noopener" class="btn sm">Enable Blogger API v3 &rarr;</a>' : '')
+        + (r.needsAuth ? '<button type="button" class="btn sm dark" onclick="connectBloggerWithGoogle()">Connect Blogger with Google</button>' : '')
+        + (art.html ? '<button type="button" class="btn sm" onclick="studioCopy(window._lastBlgDraftHtml,\'Article HTML\')">Copy HTML Article</button>' : '')
+        + (r.bloggerComposeUrl ? '<a href="' + esc(r.bloggerComposeUrl) + '" target="_blank" rel="noopener" class="btn sm ghost">Open Blogger Dashboard &rarr;</a>' : '')
+        + '</div>'
+        + (art.title ? '<h3 style="margin:6px 0;color:#111827">' + esc(art.title) + '</h3>' : '')
+        + (art.html ? '<div class="article-preview" style="background:#fff;color:#111827;padding:12px;border-radius:12px;border:1px solid var(--border);max-height:280px;overflow:auto">' + art.html + '</div>' : '')
+        + '</div>';
+      flash(r.err || 'Auto-publish needs Blogger API/token — your article HTML is ready below!', true);
       await refreshApp();
       return;
     }
-    var art = r.article || {};
     out.innerHTML = '<div class="card" style="border-color:#bbf7d0;background:#f0fdf4">'
       + '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">'
       + '<b style="color:#166534">&#10003; ' + esc(r.msg || 'Published!') + '</b>'
+      + '<div style="display:flex;gap:8px;flex-wrap:wrap">'
+      + (art.html ? '<button type="button" class="btn sm ghost" onclick="studioCopy(window._lastBlgDraftHtml,\'Article HTML\')">Copy HTML</button>' : '')
       + (r.link ? '<a href="' + esc(r.link) + '" target="_blank" rel="noopener" class="btn sm">View Live Article &rarr;</a>' : '')
-      + '</div>'
+      + '</div></div>'
       + (art.title ? '<h3 style="margin:10px 0 6px">' + esc(art.title) + '</h3>' : '')
       + (art.html ? '<div class="article-preview" style="background:#fff;padding:12px;border-radius:12px;border:1px solid var(--border);max-height:280px;overflow:auto">' + art.html + '</div>' : '')
       + '</div>';
@@ -1632,22 +1670,27 @@
     var yourBlogsHtml = '';
     bBlogs.forEach(function (pair) {
       var bid = pair[0], b = pair[1];
-      var isPaused = b.status === 'PAUSED' || !b.hasToken;
+      var hasTok = Boolean(b.tokEnc || b.hasToken);
+      var isUrlOnly = b.status === 'URL_ONLY' || (!hasTok && b.status !== 'PAUSED');
+      var isPaused = b.status === 'PAUSED';
+      var pillHtml = isPaused
+        ? '<span class="st-pill st-err">Paused</span>'
+        : (isUrlOnly ? '<span class="st-pill st-wait">URL Connected</span>' : '<span class="st-pill st-ok">Live</span>');
       yourBlogsHtml += '<div class="blg-blog-card">'
         + '<div style="display:flex;align-items:center;gap:12px">'
         + navSvg('blogger')
         + '<div style="min-width:0;flex:1"><div style="font-weight:800;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(b.name) + '</div>'
         + '<div class="mu" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><a href="' + esc(b.url) + '" target="_blank" rel="noopener">' + esc(b.url || ('Blog ID: ' + bid)) + '</a></div></div>'
-        + (isPaused ? '<span class="st-pill st-err">Paused</span>' : '<span class="st-pill st-ok">Live</span>')
+        + pillHtml
         + '</div>'
         + '<div class="blg-meta-box">'
         + '<div class="blg-meta-row"><span class="mu">Articles</span><b>' + Number(b.postsCount || 0) + '</b></div>'
         + '<div class="blg-meta-row"><span class="mu">Google account</span><b style="max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(b.email || (APP && APP.email) || '') + '</b></div>'
-        + (isPaused && b.lastErr ? '<div style="color:#b91c1c;font-size:11.5px;margin-top:2px">' + esc(b.lastErr) + '</div>' : '')
+        + (b.lastErr ? '<div style="color:' + (isPaused ? '#b91c1c' : '#92400e') + ';font-size:11.5px;margin-top:2px;overflow-wrap:anywhere">' + esc(b.lastErr) + '</div>' : '')
         + '</div>'
         + '<div style="display:flex;gap:8px;margin-top:auto">'
-        + '<button class="btn" style="flex:1" onclick="openBlogAutomation(\'blogger:' + esc(bid) + '\')">&#9889; Create automation</button>'
-        + '<button class="btn ghost" onclick="delItem(\'bloggerBlogs\',\'' + esc(bid) + '\')">Remove</button>'
+        + '<button type="button" class="btn" style="flex:1" onclick="openBlogAutomation(\'blogger:' + esc(bid) + '\')">&#9889; Create automation</button>'
+        + '<button type="button" class="btn ghost" onclick="delItem(\'bloggerBlogs\',\'' + esc(bid) + '\')">Remove</button>'
         + '</div></div>';
     });
     wpSites.forEach(function (pair) {
@@ -1664,8 +1707,8 @@
         + '<div class="blg-meta-row"><span class="mu">Username</span><b>' + esc(s.username || '') + '</b></div>'
         + '</div>'
         + '<div style="display:flex;gap:8px;margin-top:auto">'
-        + '<button class="btn" style="flex:1" onclick="openBlogAutomation(\'wordpress:' + esc(sid) + '\')">&#9889; Create automation</button>'
-        + '<button class="btn ghost" onclick="delItem(\'wpSites\',\'' + esc(sid) + '\')">Remove</button>'
+        + '<button type="button" class="btn" style="flex:1" onclick="openBlogAutomation(\'wordpress:' + esc(sid) + '\')">&#9889; Create automation</button>'
+        + '<button type="button" class="btn ghost" onclick="delItem(\'wpSites\',\'' + esc(sid) + '\')">Remove</button>'
         + '</div></div>';
     });
 
@@ -1676,7 +1719,7 @@
       + '<h2 style="margin:0 0 8px;font-size:21px">What Blogger does</h2>'
       + '<p class="mu" style="margin:0;font-size:14.5px;line-height:1.55">Your Blogger or WordPress blog keeps growing while you do other things. You set it up once, and AI writes full articles, puts them on your blog and shares them for you.</p>'
       + '<div class="blg-step-grid">'
-      + '<div class="blg-step-card"><span class="blg-step-num">1</span><div class="blg-step-ico">&#128279;</div><h3 style="margin:0 0 6px;font-size:16px">Connect your blog</h3><p class="mu" style="margin:0;font-size:13px;line-height:1.5">Press Connect Blogger and every blog on that Google account comes in, or connect WordPress with an Application Password.</p></div>'
+      + '<div class="blg-step-card"><span class="blg-step-num">1</span><div class="blg-step-ico">&#128279;</div><h3 style="margin:0 0 6px;font-size:16px">Connect your blog</h3><p class="mu" style="margin:0;font-size:13px;line-height:1.5">Press Connect Blogger and every blog on that Google account comes in, or connect immediately with your Blogspot URL or WordPress Application Password.</p></div>'
       + '<div class="blg-step-card"><span class="blg-step-num">2</span><div class="blg-step-ico">&#127942;</div><h3 style="margin:0 0 6px;font-size:16px">Pick a category or write a prompt</h3><p class="mu" style="margin:0;font-size:13px;line-height:1.5">Choose from more than fifty ready categories, like stories, gym, recipes or money, or tell the AI exactly what to write.</p></div>'
       + '<div class="blg-step-card"><span class="blg-step-num">3</span><div class="blg-step-ico">&#128228;</div><h3 style="margin:0 0 6px;font-size:16px">It writes, posts and shares</h3><p class="mu" style="margin:0;font-size:13px;line-height:1.5">A full SEO article with pictures and real links goes on your blog, then to Facebook, Instagram, Pinterest or X if you want.</p></div>'
       + '</div></div>'
@@ -1689,7 +1732,7 @@
       + '</div>'
 
       + '<div class="blg-connect-banner">'
-      + '<div class="blg-connect-top"><div class="blg-b-badge">B</div><div><div style="font-weight:800;font-size:17px">Connect your blog</div><div style="font-size:13px;opacity:.92">Blogger with one button, or WordPress with an Application Password.</div></div></div>'
+      + '<div class="blg-connect-top"><div class="blg-b-badge">B</div><div><div style="font-weight:800;font-size:17px">Connect your blog</div><div style="font-size:13px;opacity:.92">One-click Google Blogger sync, Blogspot URL import, or WordPress Application Password.</div></div></div>'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">'
       + '<button type="button" class="blg-btn-white" onclick="connectBloggerWithGoogle()"><span style="font-weight:900;color:#ea580c">B</span> Connect Blogger</button>'
       + '<button type="button" class="blg-btn-wp" onclick="toggleWpConnectBox()"><span style="font-weight:900">W</span> Connect WordPress</button>'
@@ -1697,24 +1740,43 @@
       + '</div>'
       + '</div>'
 
+      + (window.BLOGGER_DISABLED_URL
+        ? '<div class="card" style="border-color:#f59e0b;background:#fffbeb;margin-bottom:14px">'
+          + '<div style="font-weight:800;font-size:15px;color:#92400e;margin-bottom:6px">Google Cloud Setup Needed for 1-Click Google Sync (10 seconds)</div>'
+          + '<p class="mu" style="margin:0 0 10px;font-size:13px;color:#78350f">Google blocked the automatic sync only because <b>Blogger API v3</b> is not enabled yet in this Firebase project. Click Enable below, wait 10 seconds, then press Retry — or connect immediately using your Blog URL right below.</p>'
+          + '<div style="display:flex;gap:8px;flex-wrap:wrap">'
+          + '<a class="btn sm" href="' + esc(window.BLOGGER_DISABLED_URL) + '" target="_blank" rel="noopener">1. Enable Blogger API v3 &rarr;</a>'
+          + '<button type="button" class="btn sm dark" onclick="connectBloggerWithGoogle()">2. Retry Connect Blogger</button>'
+          + '</div></div>'
+        : '')
+
+      + '<div class="card" style="margin-bottom:14px">'
+      + '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">'
+      + '<div><b>Instant Connect by Blog URL</b> <span class="mu" style="font-size:12.5px">&middot; Works immediately without Google Cloud setup</span></div>'
+      + '</div>'
+      + '<div style="display:flex;gap:8px;flex-wrap:wrap">'
+      + '<input type="url" id="blgUrlIn" placeholder="Paste your Blogspot URL (e.g. https://yourblog.blogspot.com)" style="flex:1;min-width:220px">'
+      + '<button type="button" class="btn" onclick="connectBloggerByUrl()">Connect Blog URL</button>'
+      + '</div></div>'
+
       + '<div id="blgWpBox" class="card" style="display:none;margin-bottom:16px">'
       + '<div class="form-sec-head"><span class="form-sec-num">WP</span><h3>Connect WordPress Site</h3></div>'
       + '<label class="fl" style="margin-top:0">WordPress Site URL (own domain)</label><input type="url" id="wpUrl" placeholder="https://yourblog.com">'
       + '<div class="row-2"><div><label class="fl">Username</label><input type="text" id="wpUser" placeholder="admin"></div><div><label class="fl">Application Password</label><input type="password" id="wpPass" placeholder="xxxx xxxx xxxx xxxx"></div></div>'
-      + '<div style="display:flex;gap:8px;margin-top:12px"><button class="btn" onclick="saveWpSite()">Test &amp; Connect WordPress</button><button class="btn ghost" onclick="toggleWpConnectBox()">Close</button></div>'
+      + '<div style="display:flex;gap:8px;margin-top:12px"><button type="button" class="btn" onclick="saveWpSite()">Test &amp; Connect WordPress</button><button type="button" class="btn ghost" onclick="toggleWpConnectBox()">Close</button></div>'
       + '</div>'
 
       + '<div id="blgManualBox" class="card" style="display:none;margin-bottom:16px">'
       + '<div class="form-sec-head"><span class="form-sec-num">B</span><h3>Connect Blogger Manually</h3></div>'
       + '<div class="row-2"><div><label class="fl" style="margin-top:0">Blog ID or Blogspot URL</label><input type="text" id="blgManId" placeholder="e.g. https://myblog.blogspot.com or 1234567890"></div>'
-      + '<div><label class="fl" style="margin-top:0">Google OAuth Access Token</label><input type="password" id="blgManTok" placeholder="ya29...."></div></div>'
-      + '<div style="display:flex;gap:8px;margin-top:12px"><button class="btn" onclick="connectManualBlogger()">Connect Blog</button><button class="btn ghost" onclick="toggleManualBloggerBox()">Close</button></div>'
+      + '<div><label class="fl" style="margin-top:0">Google OAuth Access Token (optional for URL)</label><input type="password" id="blgManTok" placeholder="ya29...."></div></div>'
+      + '<div style="display:flex;gap:8px;margin-top:12px"><button type="button" class="btn" onclick="connectManualBlogger()">Connect Blog</button><button type="button" class="btn ghost" onclick="toggleManualBloggerBox()">Close</button></div>'
       + '</div>'
 
       + '<div class="sec-head"><h2>Your blogs</h2><span class="mu" style="font-size:13px">' + blogsConnected + ' connected</span></div>'
       + (blogsConnected
         ? '<div class="grid-3" id="blgYourBlogs">' + yourBlogsHtml + '</div>'
-        : '<div class="card empty-box" style="margin-bottom:18px"><h3 style="margin:0 0 6px">No blogs connected yet</h3><p class="mu" style="margin:0 0 12px">Press <b>Connect Blogger</b> above (or sign in with Google/Gmail) and every blog on that Google account will appear here automatically.</p><button class="btn" onclick="connectBloggerWithGoogle()">Connect Blogger with Google</button></div>')
+        : '<div class="card empty-box" style="margin-bottom:18px"><h3 style="margin:0 0 6px">No blogs connected yet</h3><p class="mu" style="margin:0 0 12px">Press <b>Connect Blogger</b> above, or paste your Blogspot URL above to connect right away.</p><button type="button" class="btn" onclick="connectBloggerWithGoogle()">Connect Blogger with Google</button></div>')
 
       + '<div class="card" id="blgAutoBuilder" style="margin:18px 0">'
       + '<div class="form-sec-head"><span class="form-sec-num">&#9889;</span><h3>Blog Automation &amp; Article Writer</h3></div>'

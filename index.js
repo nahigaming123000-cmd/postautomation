@@ -16,6 +16,8 @@ const {
   publishWordPressPost,
   publishBloggerPost,
   fetchGoogleBloggerBlogs,
+  discoverBloggerByUrl,
+  extractBloggerApiDisabledUrl,
   generateSeoBlogArticle,
 } = require('./lib/studios-api');
 
@@ -711,16 +713,28 @@ app.post('/api/app', async (req, res) => {
       return res.json({ ok: true, msg: `${saved} valid key(s) saved.${bad ? ` ${bad} invalid rejected.` : ''}` });
     }
     if (action === 'add_account') {
-      const check = await testAccountCreds(body.type, body.creds || {});
+      const creds = body.creds || {};
+      const hasAnyValue = Object.values(creds).some((v) => String(v || '').trim() !== '');
+      if (!hasAnyValue) {
+        return res.status(400).json({ ok: false, err: 'Please fill in your account credentials before clicking Add.' });
+      }
+      const check = await testAccountCreds(body.type, creds);
+      if (!check.ok && !body.saveAnyway) {
+        return res.json({
+          ok: false,
+          err: check.info || 'Could not verify account credentials.',
+          msg: `Could not connect: ${check.info || 'Invalid credentials'}`,
+        });
+      }
       await rtdb().ref(`users/${uid}/accounts`).push({
         type: body.type,
         name: (body.name || '').trim() || check.remote_name || body.type,
         avatar: check.avatar || '',
         lastOk: check.ok,
         lastErr: check.ok ? '' : check.info,
-        c: enc(JSON.stringify(body.creds || {})),
+        c: enc(JSON.stringify(creds)),
       });
-      return res.json({ ok: check.ok, msg: check.ok ? `Account saved! (${check.info})` : `Saved, but test returned: ${check.info}` });
+      return res.json({ ok: true, msg: check.ok ? `Account connected! (${check.info})` : `Saved, but test returned: ${check.info}` });
     }
     if (action === 'test_account') {
       const a = (await loadCol(uid, 'accounts'))[body.id];
@@ -893,7 +907,39 @@ Return ONLY JSON: {"posts":[{"platform":"Facebook / LinkedIn","text":"..."},{"pl
       return res.json(await publishWordPressPost({ url: site.url, username: site.username, appPassword: dec(site.passEnc) }, { ...(body.post || {}), status: body.status || 'draft' }, fetchWithTimeout));
     }
     if (action === 'blogger_publish') {
-      return res.json(await publishBloggerPost({ blogId: body.blogId, token: body.token }, body.post || {}, fetchWithTimeout));
+      const blogKey = String(body.blogKey || body.blogId || '').trim();
+      let token = String(body.token || '').trim();
+      let blogId = String(body.blogId || '').trim();
+      if ((!token || !blogId) && blogKey) {
+        const bBlog = (await loadCol(uid, 'bloggerBlogs'))[blogKey];
+        if (bBlog) {
+          blogId = blogId || bBlog.blogId || blogKey;
+          token = token || dec(bBlog.tokEnc || '');
+        }
+      }
+      return res.json(await publishBloggerPost({ blogId, token }, body.post || {}, fetchWithTimeout));
+    }
+    if (action === 'blogger_connect_url') {
+      const disc = await discoverBloggerByUrl(body.url || '', fetchWithTimeout);
+      if (!disc.ok) return res.json(disc);
+      const tok = String(body.token || '').trim();
+      const nowSec = Math.floor(Date.now() / 1000);
+      await rtdb().ref(`users/${uid}/bloggerBlogs/${disc.blogId}`).set({
+        blogId: disc.blogId,
+        name: disc.name,
+        url: disc.url,
+        postsCount: disc.postsCount || 0,
+        email: String(body.email || decoded.email || '').trim(),
+        status: tok ? 'LIVE' : 'URL_ONLY',
+        lastErr: tok ? '' : 'Connected via Blog URL (enable Blogger API or add OAuth token for 1-click auto-publish; AI Writer creates ready HTML meanwhile).',
+        ...(tok ? { tokEnc: enc(tok) } : {}),
+        connectedAt: nowSec,
+      });
+      return res.json({
+        ok: true,
+        blog: disc,
+        msg: `Connected "${disc.name}" (${disc.postsCount} articles found)!`,
+      });
     }
     if (action === 'blogger_sync') {
       const tok = String(body.accessToken || '').trim();
@@ -926,14 +972,35 @@ Return ONLY JSON: {"posts":[{"platform":"Facebook / LinkedIn","text":"..."},{"pl
     if (action === 'blogger_connect_manual') {
       const rawInput = String(body.urlOrId || '').trim();
       const tok = String(body.token || '').trim();
-      if (!rawInput || !tok) return res.status(400).json({ ok: false, err: 'Enter your Blog ID or URL and Google OAuth access token.' });
+      if (!rawInput) return res.status(400).json({ ok: false, err: 'Enter your Blogspot URL or numeric Blog ID.' });
+      // Allow connecting purely by Blogspot URL when no token is provided
+      if (!tok) {
+        if (/^https?:\/\//i.test(rawInput) || rawInput.includes('.')) {
+          const disc = await discoverBloggerByUrl(rawInput, fetchWithTimeout);
+          if (!disc.ok) return res.json(disc);
+          await rtdb().ref(`users/${uid}/bloggerBlogs/${disc.blogId}`).set({
+            blogId: disc.blogId,
+            name: disc.name,
+            url: disc.url,
+            postsCount: disc.postsCount || 0,
+            email: decoded.email || '',
+            status: 'URL_ONLY',
+            lastErr: 'Connected via URL. Add OAuth token or enable Blogger API v3 for automatic publishing.',
+            connectedAt: Math.floor(Date.now() / 1000),
+          });
+          return res.json({ ok: true, msg: `Connected "${disc.name}" via Blog URL!` });
+        }
+        return res.status(400).json({ ok: false, err: 'Paste your Blogspot URL (e.g. https://myblog.blogspot.com) or enter a Blog ID + OAuth Token.' });
+      }
       const endpoint = /^https?:\/\//i.test(rawInput)
         ? `https://www.googleapis.com/blogger/v3/blogs/byurl?url=${encodeURIComponent(rawInput)}`
         : `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(rawInput)}`;
       const resBlog = await fetchWithTimeout(endpoint, { headers: { Authorization: `Bearer ${tok}` } }, 12000);
       const b = await resBlog.json();
       if (!resBlog.ok || !b.id) {
-        return res.json({ ok: false, err: b?.error?.message || `Blogger API HTTP ${resBlog.status}` });
+        const msg = b?.error?.message || `Blogger API HTTP ${resBlog.status}`;
+        const apiDisabledUrl = extractBloggerApiDisabledUrl(msg);
+        return res.json({ ok: false, err: msg, ...(apiDisabledUrl ? { apiDisabledUrl } : {}) });
       }
       const blogId = String(b.id);
       await rtdb().ref(`users/${uid}/bloggerBlogs/${blogId}`).set({
@@ -971,6 +1038,7 @@ Return ONLY JSON: {"posts":[{"platform":"Facebook / LinkedIn","text":"..."},{"pl
 
       let pub = { ok: false, err: 'Select a blog first', link: '' };
       let blogName = 'Blog';
+      let bloggerBlogId = '';
       const blogKey = String(body.blogKey || '').trim();
       const blogKind = body.blogKind === 'wordpress' ? 'wordpress' : 'blogger';
 
@@ -985,17 +1053,18 @@ Return ONLY JSON: {"posts":[{"platform":"Facebook / LinkedIn","text":"..."},{"pl
         );
       } else {
         const bBlog = (await loadCol(uid, 'bloggerBlogs'))[blogKey];
-        if (!bBlog) return res.status(404).json({ ok: false, err: 'Blogger blog not found. Press Connect Blogger first.' });
+        if (!bBlog) return res.status(404).json({ ok: false, err: 'Blogger blog not found. Connect Blogger first.' });
         blogName = bBlog.name || bBlog.url;
+        bloggerBlogId = String(bBlog.blogId || blogKey);
         const tok = String(body.bloggerAccessToken || '').trim() || dec(bBlog.tokEnc);
         if (body.bloggerAccessToken) await rtdb().ref(`users/${uid}/bloggerBlogs/${blogKey}`).update({ tokEnc: enc(tok) });
         pub = await publishBloggerPost(
-          { blogId: bBlog.blogId || blogKey, token: tok },
+          { blogId: bloggerBlogId, token: tok },
           { title: art.title, html: postHtml, labels: art.tags || [], isDraft: body.status === 'draft' },
           fetchWithTimeout
         );
         if (!pub.ok && /401|403|unauth|credential|token|expired|invalid|permission/i.test(String(pub.err || ''))) {
-          await rtdb().ref(`users/${uid}/bloggerBlogs/${blogKey}`).update({ status: 'PAUSED', lastErr: 'Google paused new posts — press Connect Blogger to reconnect.' });
+          await rtdb().ref(`users/${uid}/bloggerBlogs/${blogKey}`).update({ status: 'PAUSED', lastErr: 'Reconnect Google Blogger or copy the generated HTML below.' });
         } else if (pub.ok) {
           await rtdb().ref(`users/${uid}/bloggerBlogs/${blogKey}`).update({ status: 'LIVE', lastErr: '', postsCount: Number(bBlog.postsCount || 0) + 1 });
         }
@@ -1010,7 +1079,7 @@ Return ONLY JSON: {"posts":[{"platform":"Facebook / LinkedIn","text":"..."},{"pl
         title: art.title,
         link: pub.link || '',
         ok: Boolean(pub.ok),
-        err: pub.ok ? '' : (pub.err || 'Failed'),
+        err: pub.ok ? '' : (pub.err || 'Ready to copy/paste'),
       });
 
       const shareAccIds = Array.isArray(body.shareAccIds) ? body.shareAccIds : [];
@@ -1023,6 +1092,9 @@ Return ONLY JSON: {"posts":[{"platform":"Facebook / LinkedIn","text":"..."},{"pl
         ok: pub.ok,
         msg: pub.ok ? `Published "${art.title}" to ${blogName}!` : pub.err,
         err: pub.ok ? '' : pub.err,
+        ...(pub.apiDisabledUrl ? { apiDisabledUrl: pub.apiDisabledUrl } : {}),
+        ...(pub.needsAuth ? { needsAuth: true } : {}),
+        bloggerComposeUrl: bloggerBlogId ? `https://www.blogger.com/blog/posts/${encodeURIComponent(bloggerBlogId)}` : '',
         link: pub.link || '',
         article: { ...art, imageUrl: imgUrl, html: postHtml },
       });
@@ -1130,7 +1202,7 @@ body.dark .logout-btn,body.dark .btn.ghost,body.dark .back-link,body.dark .acc-p
 body.dark .top-header{background:rgba(28,26,22,.92)}
 body.dark code{background:#2a261e;color:#ffd23f}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--text);min-height:100vh;transition:background .15s,color .15s}
+body{margin:0;background:var(--bg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--text);min-height:100vh;overflow-x:hidden;transition:background .15s,color .15s}
 a{color:inherit} code{background:#f3ecdc;padding:2px 6px;border-radius:6px;font-size:12px}
 
 /* Login */
@@ -1141,7 +1213,7 @@ a{color:inherit} code{background:#f3ecdc;padding:2px 6px;border-radius:6px;font-
 .login-card h1{margin:0;font-size:26px}.login-card h1 u{text-decoration-color:#ffd23f;text-decoration-thickness:3px;text-underline-offset:4px}
 
 /* Shell */
-.shell{display:none;min-height:100vh}.shell.on{display:flex}
+.shell{display:none;min-height:100vh;max-width:100vw;overflow-x:hidden}.shell.on{display:flex}
 aside.jg-aside{width:248px;padding:14px 12px;background:#fffdf9;border-right:1px solid var(--border);position:sticky;top:0;height:100vh;display:flex;flex-direction:column;flex-shrink:0}
 .brand-row{display:flex;align-items:center;gap:10px;padding:4px 8px 14px;text-decoration:none;cursor:pointer}
 .brand-badge{width:34px;height:34px;border-radius:10px;background:#1e1a12;color:var(--gold);display:grid;place-items:center;font-weight:800;font-size:14px}
@@ -1158,16 +1230,16 @@ aside.jg-aside{width:248px;padding:14px 12px;background:#fffdf9;border-right:1px
 .side-foot{border-top:1px solid var(--border);padding-top:10px;margin-top:8px}
 .user-box{display:flex;align-items:center;gap:10px;padding:6px 6px 8px}
 .avatar{width:34px;height:34px;border-radius:50%;background:var(--gold);color:#211b0f;display:grid;place-items:center;font-weight:800;font-size:15px;flex-shrink:0}
-.u-meta{min-width:0}.u-name{font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.u-mail{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.u-meta{min-width:0;flex:1}.u-name{font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.u-mail{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .logout-btn{width:100%;display:flex;align-items:center;justify-content:center;gap:6px;padding:8px;border-radius:10px;border:1px solid var(--border);background:#fff;cursor:pointer;font-size:13px;font-weight:600}
 .tk-pill{font-size:11px;color:var(--muted);text-align:center;margin-top:8px;display:flex;align-items:center;justify-content:center;gap:5px}
 .dot{width:7px;height:7px;border-radius:50%;background:#22c55e;display:inline-block}
 main.jg-main{flex:1;padding:18px 28px 36px;max-width:1200px;min-width:0}
 
 /* Top Header Bar */
-.top-header{display:flex;align-items:center;justify-content:space-between;gap:12px;background:rgba(255,253,249,.92);backdrop-filter:blur(8px);border:1px solid var(--border);border-radius:18px;padding:9px 14px;margin-bottom:20px;box-shadow:0 4px 14px rgba(43,37,24,.05);position:sticky;top:10px;z-index:40}
-.hdr-user{display:flex;align-items:center;gap:10px;min-width:0}
-.hdr-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.top-header{display:flex;align-items:center;justify-content:space-between;gap:10px;background:rgba(255,253,249,.92);backdrop-filter:blur(8px);border:1px solid var(--border);border-radius:18px;padding:9px 12px;margin-bottom:20px;box-shadow:0 4px 14px rgba(43,37,24,.05);position:sticky;top:10px;z-index:40;max-width:100%}
+.hdr-user{display:flex;align-items:center;gap:9px;min-width:0;flex:1}
+.hdr-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
 .hdr-status-pill{display:inline-flex;align-items:center;gap:6px;background:var(--gold-soft);border:1px solid #f2d265;padding:5px 11px;border-radius:99px;font-size:12px;font-weight:700;color:#714e00}
 .hdr-icon-btn{position:relative;width:36px;height:36px;border-radius:10px;border:1px solid var(--border);background:#fff;color:var(--text);display:grid;place-items:center;cursor:pointer;font-size:14px;transition:.15s}
 .hdr-icon-btn:hover{border-color:#d9ae1c;background:var(--gold-soft)}
@@ -1290,8 +1362,11 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#d9ae1c;backgr
 .av-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .av-img{width:100%;height:100%;border-radius:50%;object-fit:cover;border:1px solid var(--border);background:#f3ecdc}
 .av-bdg{position:absolute;right:-3px;bottom:-3px;border-radius:50%;background:#fff;padding:1px;display:grid;place-items:center;box-shadow:0 1px 3px rgba(0,0,0,.2)}
-.alert{padding:12px 16px;border-radius:12px;margin-bottom:16px;font-size:14px;font-weight:500;border:1px solid #f0d77b;background:#fff7d6;display:none}
+.alert{padding:12px 16px;border-radius:12px;margin-bottom:16px;font-size:14px;font-weight:500;border:1px solid #f0d77b;background:#fff7d6;display:none;word-break:break-word;overflow-wrap:anywhere;line-height:1.45;max-width:100%}
 .alert.err{background:#fee2e2;border-color:#fca5a5;color:#991b1b}.alert.show{display:block}
+.jg-modal-wrap{position:fixed;inset:0;z-index:9000;background:rgba(15,23,42,.56);backdrop-filter:blur(3px);display:none;place-items:center;padding:16px}
+.jg-modal-wrap.open{display:grid}
+.jg-modal{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:20px;padding:22px;width:min(420px,100%);box-shadow:0 20px 50px rgba(0,0,0,.25)}
 .steps{display:flex;flex-direction:column;gap:12px;margin:14px 0 18px}.step{display:flex;align-items:flex-start;gap:11px;font-size:13.5px;line-height:1.45}
 .step-num{width:24px;height:24px;border-radius:8px;background:var(--gold);font-weight:800;font-size:12px;display:grid;place-items:center;flex-shrink:0}
 .back-link{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--muted);text-decoration:none;margin-bottom:14px;font-weight:700;cursor:pointer;padding:6px 12px;border-radius:99px;background:#fffdf9;border:1px solid var(--border)}
@@ -1302,8 +1377,8 @@ th{font-size:12px;text-transform:uppercase;color:var(--muted)}
 .st-ok{background:#dcfce7;color:#166534}.st-err{background:#fee2e2;color:#991b1b}.st-wait{background:#fef3c7;color:#92400e}
 .swatches{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 12px}.sw{width:38px;height:36px;border-radius:10px;border:2px solid transparent;font-weight:800;font-size:13px;cursor:pointer;display:grid;place-items:center}.sw.on{border-color:#2b2518;transform:scale(1.06)}
 .empty-box{text-align:center;padding:34px 18px}.empty-ico{width:52px;height:52px;border-radius:14px;background:var(--gold);display:grid;place-items:center;margin:0 auto 12px;box-shadow:0 4px 0 var(--gold-d);font-size:22px}
-.mode-tabs{display:inline-flex;background:#efe6d4;padding:4px;border-radius:12px;gap:4px}
-.mode-tab{padding:8px 16px;border-radius:9px;border:0;background:transparent;font-weight:700;font-size:13.5px;cursor:pointer;color:var(--muted)}
+.mode-tabs{display:inline-flex;flex-wrap:wrap;max-width:100%;background:#efe6d4;padding:4px;border-radius:12px;gap:4px}
+.mode-tab{padding:8px 14px;border-radius:9px;border:0;background:transparent;font-weight:700;font-size:13px;cursor:pointer;color:var(--muted)}
 .mode-tab.on{background:#fff;color:var(--text);box-shadow:0 2px 6px rgba(0,0,0,.08)}
 .news-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;margin-top:12px}
 .news-item{border:1px solid var(--border);border-radius:12px;overflow:hidden;background:#fffdf9;display:flex;flex-direction:column}
@@ -1580,6 +1655,10 @@ th{font-size:12px;text-transform:uppercase;color:var(--muted)}
   <div class="context-item" style="color:#EF4444" onclick="deleteSelected()"><span><i class="fas fa-trash"></i> Delete</span></div>
 </div>
 
+<div class="jg-modal-wrap" id="jgDialogWrap">
+  <div class="jg-modal" id="jgDialogCard"></div>
+</div>
+
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script>
@@ -1602,9 +1681,9 @@ const PLATFORMS = {
   threads:     { title:'Threads', short:'Threads', color:'#111111', desc:'Your Threads profile, through your own Meta app.', fields:[{k:'user_id',l:'Threads User ID',ph:'123456789...'},{k:'token',l:'Threads Access Token',ph:'THQ...',type:'password'}], steps:['Enable <b>Threads API</b> in your Meta app dashboard at <b>developers.facebook.com</b>.','Generate a token with <code>threads_basic</code> and <code>threads_content_publish</code> permissions.'] },
   pinterest:   { title:'Pinterest', short:'Pinterest', color:'#E60023', desc:'Publish Pins to a board via Pinterest API v5.', fields:[{k:'board_id',l:'Board ID',ph:'Board ID'},{k:'token',l:'Access token',ph:'pina_...',type:'password'}], steps:['Create an app at <b>developers.pinterest.com</b> with <code>boards:read</code> and <code>pins:write</code>.','Paste your Board ID and token. (Image required per Pin.)'] },
   telegram:    { title:'Telegram', short:'Telegram', color:'#26A5E4', desc:'Post to Telegram channels/groups via Bot API.', fields:[{k:'chat_id',l:'Channel / Chat ID',ph:'@channel or -100...'},{k:'bot_token',l:'Bot Token',ph:'123456:AA...',type:'password'}], steps:['Create a bot via <b>@BotFather</b> and add it as Admin to your channel.'] },
-  tiktok:      { title:'TikTok', short:'TikTok', color:'#0f172a', desc:'Post straight to your TikTok profile with Content Posting API.', fields:[{k:'open_id',l:'TikTok Handle / Open ID',ph:'@username'},{k:'token',l:'Access Token',ph:'act....',type:'password'}], steps:['Register your app on <b>developers.tiktok.com</b> with <b>Content Posting API</b> (<code>video.publish</code>).','Paste your OAuth Access Token to send posts & videos directly.'] },
-  youtube:     { title:'YouTube', short:'YouTube', color:'#FF0000', desc:'Your videos go to your YouTube channel as Shorts.', fields:[{k:'channel_id',l:'Channel Handle / ID',ph:'@channel or UC...'},{k:'token',l:'OAuth Access Token',ph:'ya29....',type:'password'}], steps:['Enable <b>YouTube Data API v3</b> in Google Cloud Console.','Authorize with <code>youtube.upload</code> scope and paste your OAuth token.'] },
-  dailymotion: { title:'Dailymotion', short:'Dailymotion', color:'#0066DC', desc:'Your videos go to your Dailymotion channel.', fields:[{k:'channel',l:'Channel Handle',ph:'mychannel'},{k:'token',l:'Access Token',ph:'OAuth Token',type:'password'}], steps:['Create an API key in <b>Dailymotion Studio &rarr; Partner HQ</b>.','Authenticate with <code>manage_videos</code> permission and paste your token.'] },
+  tiktok:      { title:'TikTok', short:'TikTok', color:'#0f172a', desc:'Post straight to your TikTok profile with Content Posting API.', fields:[{k:'token',l:'OAuth Access Token',ph:'act.xxx...',type:'password'},{k:'privacy',l:'Privacy Level (optional)',ph:'PUBLIC_TO_EVERYONE or SELF_ONLY'}], steps:['Register your app on <b>developers.tiktok.com</b> with <b>Content Posting API</b> (<code>video.publish</code>, <code>user.info.basic</code>).','Paste your OAuth Access Token to send photos & videos directly.'] },
+  youtube:     { title:'YouTube', short:'YouTube', color:'#FF0000', desc:'Your videos go to your YouTube channel as Shorts.', fields:[{k:'token',l:'OAuth2 Access Token',ph:'ya29....',type:'password'},{k:'privacy',l:'Privacy (public / unlisted / private)',ph:'public'}], steps:['Enable <b>YouTube Data API v3</b> in Google Cloud Console.','Authorize with <code>youtube.upload</code> and <code>youtube.readonly</code> scopes and paste your OAuth token.'] },
+  dailymotion: { title:'Dailymotion', short:'Dailymotion', color:'#0066DC', desc:'Your videos go to your Dailymotion channel.', fields:[{k:'token',l:'OAuth Access Token',ph:'OAuth Token',type:'password'},{k:'channel',l:'Channel Category (optional)',ph:'news, tech, sport'}], steps:['Create an API key in <b>Dailymotion Studio &rarr; Partner HQ</b>.','Authenticate with <code>manage_videos</code> permission and paste your token.'] },
   bluesky:     { title:'Bluesky', short:'Bluesky', color:'#0285FF', desc:'Post with one app password. No developer app, no review.', fields:[{k:'handle',l:'Bluesky Handle',ph:'name.bsky.social'},{k:'app_password',l:'App Password',ph:'xxxx-xxxx-xxxx-xxxx',type:'password'}], steps:['Open Bluesky <b>Settings &rarr; Privacy and Security &rarr; App Passwords</b>.','Create a new App Password and paste it with your handle.'] },
   linkedin:    { title:'LinkedIn', short:'LinkedIn', color:'#0A66C2', desc:'Share updates and links to LinkedIn via UGC API.', fields:[{k:'author_urn',l:'Person ID or Organization URN',ph:'urn:li:person:xxxx'},{k:'token',l:'OAuth Access Token',ph:'AQ...',type:'password'}], steps:['Create an app in LinkedIn Developer Portal with <b>Share on LinkedIn</b>.','Paste your Author URN and OAuth token with <code>w_member_social</code>.'] }
 };
@@ -1772,18 +1851,58 @@ function authRun(m) {
   (m === 'in' ? auth.signInWithEmailAndPassword(em, pw) : auth.createUserWithEmailAndPassword(em, pw))
     .catch(function(e){ document.getElementById('authErr').textContent = e.message; });
 }
+window.jgModal = function(opts) {
+  return new Promise(function(resolve) {
+    var wrap = document.getElementById('jgDialogWrap');
+    var card = document.getElementById('jgDialogCard');
+    if (!wrap || !card) { resolve(opts.input ? null : false); return; }
+    var html = '<h3 style="margin:0 0 8px">' + esc(opts.title || 'Notice') + '</h3>'
+      + (opts.message ? '<p class="mu" style="margin:0 0 14px;line-height:1.5;word-break:break-word">' + esc(opts.message) + '</p>' : '')
+      + (opts.input ? '<input type="text" id="jgDialogInp" placeholder="' + esc(opts.placeholder || '') + '" value="' + esc(opts.defaultValue || '') + '" style="margin-bottom:14px">' : '')
+      + '<div style="display:flex;gap:8px;justify-content:flex-end">'
+      + (opts.cancelText !== false ? '<button type="button" class="btn sm ghost" id="jgDlgCancel">' + esc(opts.cancelText || 'Cancel') + '</button>' : '')
+      + '<button type="button" class="btn sm ' + (opts.danger ? 'dark' : '') + '" id="jgDlgOk">' + esc(opts.confirmText || 'OK') + '</button>'
+      + '</div>';
+    card.innerHTML = html;
+    wrap.classList.add('open');
+    var inp = document.getElementById('jgDialogInp');
+    if (inp) setTimeout(function(){ inp.focus(); }, 20);
+    var close = function(val) { wrap.classList.remove('open'); resolve(val); };
+    var cancelBtn = document.getElementById('jgDlgCancel');
+    if (cancelBtn) cancelBtn.onclick = function() { close(opts.input ? null : false); };
+    document.getElementById('jgDlgOk').onclick = function() { close(opts.input ? (inp ? inp.value : '') : true); };
+  });
+};
+window.jgAlert = function(msg, title) { return jgModal({ title: title || 'Notice', message: msg, cancelText: false, confirmText: 'OK' }); };
+window.jgConfirm = function(msg, title) { return jgModal({ title: title || 'Confirm', message: msg, confirmText: 'Yes, Continue', cancelText: 'Cancel', danger: true }); };
+window.jgPrompt = function(label, ph) { return jgModal({ title: label, input: true, placeholder: ph || '', confirmText: 'Load', cancelText: 'Cancel' }); };
+
 function googleBloggerProvider() {
   var prov = new firebase.auth.GoogleAuthProvider();
   prov.addScope('https://www.googleapis.com/auth/blogger');
   prov.setCustomParameters({ prompt: 'consent', include_granted_scopes: 'true' });
   return prov;
 }
+function getBloggerAuthInstance() {
+  try {
+    var existing = firebase.apps.find(function(a) { return a.name === 'bloggerConnect'; });
+    var app2 = existing || firebase.initializeApp(FB_CFG, 'bloggerConnect');
+    return app2.auth();
+  } catch (e) {
+    return auth;
+  }
+}
 window.GMAIL_BLOGGER_TOKEN = '';
+window.BLOGGER_DISABLED_URL = '';
 window.syncBloggerAfterGoogleLogin = async function(accessToken, email) {
   if (!accessToken || !auth.currentUser) return null;
   try {
     var r = await apiCall('blogger_sync', { accessToken: accessToken, email: email || '' });
-    if (r.ok && r.count > 0) {
+    if (r && r.apiDisabledUrl) {
+      window.BLOGGER_DISABLED_URL = r.apiDisabledUrl;
+      if (CUR_PAGE === 'blogger') renderPage();
+    } else if (r.ok && r.count > 0) {
+      window.BLOGGER_DISABLED_URL = '';
       flash(r.msg);
       await refreshApp();
     }
@@ -1791,23 +1910,36 @@ window.syncBloggerAfterGoogleLogin = async function(accessToken, email) {
   } catch (e) { return null; }
 };
 window.connectBloggerWithGoogle = async function() {
-  var u = auth.currentUser;
   var prov = googleBloggerProvider();
   try {
-    var res = u ? await u.reauthenticateWithPopup(prov).catch(function() { return u.linkWithPopup(prov); }).catch(function() { return auth.signInWithPopup(prov); }) : await auth.signInWithPopup(prov);
+    flash('Opening Google Blogger sign-in...');
+    var bAuth = getBloggerAuthInstance();
+    var res = await bAuth.signInWithPopup(prov);
     var tok = res && res.credential && res.credential.accessToken;
     var email = (res && res.user && res.user.email) || '';
+    if (bAuth !== auth) { try { bAuth.signOut(); } catch (e2) {} }
     if (!tok) {
-      flash('Google did not return a Blogger access token. Allow Blogger access in the Google popup or use Manual Token connect below.', true);
+      flash('Google did not return a Blogger access token. Use Instant Blog URL Connect right below instead.', true);
       return;
     }
     window.GMAIL_BLOGGER_TOKEN = tok;
     flash('Fetching every Blogger blog on ' + (email || 'your Google account') + '...');
     var r = await apiCall('blogger_sync', { accessToken: tok, email: email });
+    if (r && r.apiDisabledUrl) {
+      window.BLOGGER_DISABLED_URL = r.apiDisabledUrl;
+      flash(r.err || 'Enable Blogger API v3 in Google Cloud or connect your blog URL below.', true);
+      renderPage();
+      return;
+    }
+    window.BLOGGER_DISABLED_URL = '';
     flash(r.msg || r.err, !r.ok);
     await refreshApp();
   } catch (e) {
-    flash(e.message || 'Could not connect Blogger with Google', true);
+    var msg = (e && e.message) || 'Could not open Google sign-in popup.';
+    if (/popup-blocked|cancelled-popup|popup-closed/i.test(String(e && e.code || ''))) {
+      msg = 'Popup blocked by browser. Allow popups or use Instant Connect by Blog URL right below!';
+    }
+    flash(msg, true);
   }
 };
 function authGoogle() {
@@ -2358,7 +2490,7 @@ function renderBulkRows() {
   }).join('');
 }
 function addBulkRow(img, text) {
-  if (BULK_ROWS.length >= 10) { alert('Maximum 10 posts per batch.'); return; }
+  if (BULK_ROWS.length >= 10) { flash('Maximum 10 posts per batch.', true); return; }
   var st = document.getElementById('bulkStartAt') ? document.getElementById('bulkStartAt').value : '';
   var gap = parseInt((document.getElementById('bulkGapHrs') && document.getElementById('bulkGapHrs').value) || '4', 10);
   var base = st ? new Date(st).getTime() : Date.now() + 3600000;
@@ -2426,7 +2558,13 @@ async function createJob(kind) {
 }
 async function jobAction(action, id) { flash('Running...'); var r = await apiCall(action, { id: id }); flash(r.msg || r.err, !r.ok); await refreshApp(); }
 async function jobToggle(id, on) { var r = await apiCall('toggle_job', { id: id, on: on }); flash(r.msg || r.err, !r.ok); await refreshApp(); }
-async function delItem(col, id) { if (!confirm('Remove this item?')) return; var r = await apiCall('delete_item', { col: col, id: id }); flash(r.msg || r.err, !r.ok); await refreshApp(); }
+async function delItem(col, id) {
+  var ok = await jgConfirm('Are you sure you want to remove this item?', 'Remove Item');
+  if (!ok) return;
+  var r = await apiCall('delete_item', { col: col, id: id });
+  flash(r.msg || r.err, !r.ok);
+  await refreshApp();
+}
 async function saveGemKeys() { var r = await apiCall('save_keys', { keys: document.getElementById('gemKeysIn').value }); flash(r.msg || r.err, !r.ok); if (r.ok) await refreshApp(); }
 async function testGem() { document.getElementById('gemOut').textContent = 'Testing...'; var r = await apiCall('test_gemini'); document.getElementById('gemOut').textContent = r.ok ? ('Success (' + r.model + '): ' + r.caption) : ('Error: ' + r.err); }
 function pickBrBar(c, b) { document.getElementById('brBarVal').value = c; document.querySelectorAll('#brSw .sw').forEach(function(x){ x.classList.remove('on'); }); b.classList.add('on'); updBrandPrev(); }
@@ -2441,13 +2579,25 @@ async function saveBranding() {
 }
 function openAccForm(type) {
   var info = PLATFORMS[type];
-  document.getElementById('accFormBox').innerHTML = '<div class="card" style="margin:16px 0"><div class="page-head" style="margin-bottom:10px">' + platformSvg(type, 40) + '<h3 style="margin:0">Connect ' + esc(info.title) + '</h3></div><div class="steps">' + info.steps.map(function(s, idx){ return '<div class="step"><span class="step-num">' + (idx+1) + '</span><div>' + s + '</div></div>'; }).join('') + '</div><label class="fl">Display Name (optional)</label><input type="text" id="accNameIn" placeholder="Auto-filled if blank">' + info.fields.map(function(f){ return '<label class="fl">' + esc(f.l) + '</label><input type="' + (f.type||'text') + '" id="af_' + f.k + '" placeholder="' + esc(f.ph) + '">'; }).join('') + '<button class="btn" style="margin-top:14px" onclick="saveAcc(\\'' + type + '\\')">&#10003; Add ' + esc(info.title) + '</button></div>';
+  document.getElementById('accFormBox').innerHTML = '<div class="card" style="margin:16px 0"><div class="page-head" style="margin-bottom:10px">' + platformSvg(type, 40) + '<h3 style="margin:0">Connect ' + esc(info.title) + '</h3></div><div class="steps">' + info.steps.map(function(s, idx){ return '<div class="step"><span class="step-num">' + (idx+1) + '</span><div>' + s + '</div></div>'; }).join('') + '</div><label class="fl">Display Name (optional)</label><input type="text" id="accNameIn" placeholder="Auto-filled if blank">' + info.fields.map(function(f){ return '<label class="fl">' + esc(f.l) + '</label><input type="' + (f.type||'text') + '" id="af_' + f.k + '" placeholder="' + esc(f.ph) + '">'; }).join('') + '<div id="accFormErr" style="color:#b91c1c;font-size:13px;margin-top:10px;display:none"></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px"><button class="btn" id="accSaveBtn" onclick="saveAcc(\\'' + type + '\\',false)">&#10003; Verify &amp; Add ' + esc(info.title) + '</button><button class="btn ghost" id="accSaveForceBtn" style="display:none" onclick="saveAcc(\\'' + type + '\\',true)">Save Anyway</button></div></div>';
   document.getElementById('accFormBox').scrollIntoView({ behavior: 'smooth' });
 }
-async function saveAcc(type) {
+async function saveAcc(type, saveAnyway) {
   var creds = {}; PLATFORMS[type].fields.forEach(function(f){ creds[f.k] = document.getElementById('af_' + f.k).value.trim(); });
-  var r = await apiCall('add_account', { type: type, name: document.getElementById('accNameIn').value.trim(), creds: creds });
-  flash(r.msg, !r.ok); await refreshApp();
+  var errBox = document.getElementById('accFormErr');
+  var btn = document.getElementById('accSaveBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking...'; }
+  var r = await apiCall('add_account', { type: type, name: document.getElementById('accNameIn').value.trim(), creds: creds, saveAnyway: Boolean(saveAnyway) });
+  if (btn) { btn.disabled = false; btn.innerHTML = '&#10003; Verify &amp; Add ' + esc(PLATFORMS[type].title); }
+  if (!r.ok) {
+    if (errBox) { errBox.style.display = 'block'; errBox.textContent = r.err || r.msg || 'Verification failed'; }
+    var fb = document.getElementById('accSaveForceBtn');
+    if (fb) fb.style.display = 'inline-flex';
+    flash(r.msg || r.err, true);
+    return;
+  }
+  flash(r.msg, false);
+  await refreshApp();
 }
 async function testAcc(id, btn) { btn.disabled = true; var r = await apiCall('test_account', { id: id }); document.getElementById('ta_' + id).textContent = r.info; btn.disabled = false; }
 async function clearNotifs() { var r = await apiCall('clear_notifs'); flash(r.msg); await refreshApp(); }
@@ -2551,20 +2701,21 @@ async function saveEditorToPost() {
   var btn = document.getElementById('ieUseInPostBtn'); btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...';
   try {
     var r = await apiCall('upload_media', { dataUrl: state.canvas.toDataURL('image/jpeg', 0.9) });
-    if (!r.ok) alert(r.err || 'Upload failed');
+    if (!r.ok) await jgAlert(r.err || 'Upload failed', 'Save Error');
     else {
       if (EDITOR_TARGET && EDITOR_TARGET.mode === 'bulk') { BULK_ROWS[EDITOR_TARGET.idx].img = r.url; renderBulkRows(); }
       else { SINGLE_IMG_URL = r.url; document.getElementById('singleImgUrl').value = r.url; updateSinglePreview(); }
       closeImageEditor(); flash('Edited image applied to post!');
     }
-  } catch (e) { alert('Export error: ' + e.message); }
+  } catch (e) { await jgAlert('Export error: ' + e.message, 'Export Error'); }
   btn.disabled = false; btn.innerHTML = '<i class="fas fa-check"></i> Save & Use in Post';
 }
-function setBgImagePrompt() {
-  var url = prompt('Paste image URL:'); if (!url) return;
+async function setBgImagePrompt() {
+  var url = await jgPrompt('Load Background URL', 'https://example.com/photo.jpg');
+  if (!url) return;
   var im = new Image(); im.crossOrigin = 'anonymous';
   im.onload = function(){ state.backgroundImage = im; render(); saveHistory(); };
-  im.onerror = function(){ alert('Could not load image from URL.'); };
+  im.onerror = function(){ jgAlert('Could not load image from URL.', 'Image Load Error'); };
   im.src = corsSafeSrc(url.trim());
 }
 
@@ -2698,8 +2849,8 @@ function updateZoom() {
 }
 async function removeBackgroundAI() {
   var key = localStorage.getItem('jg_rbg_key') || '';
-  if (!state.selectedObj || state.selectedObj.type !== 'image') { alert('Select an image layer first.'); return; }
-  if (!key) { alert('Add your Remove.bg key in Settings first.'); return; }
+  if (!state.selectedObj || state.selectedObj.type !== 'image') { await jgAlert('Select an image layer on the canvas first.'); return; }
+  if (!key) { await jgAlert('Add your Remove.bg key in Settings (top-right gear icon) first.'); return; }
   var btn = document.getElementById('removeBgBtn'); btn.disabled = true; btn.textContent = 'Removing...';
   try {
     var img = state.selectedObj.data.img, tc = document.createElement('canvas'); tc.width = img.width; tc.height = img.height; tc.getContext('2d').drawImage(img, 0, 0);
@@ -2708,11 +2859,11 @@ async function removeBackgroundAI() {
     var resp = await fetch('https://api.remove.bg/v1.0/removebg', { method:'POST', headers:{'X-Api-Key':key}, body:fd });
     if (!resp.ok) throw new Error('Remove.bg API error');
     var ni = new Image(); ni.onload = function(){ state.selectedObj.data.img = ni; render(); saveHistory(); }; ni.src = URL.createObjectURL(await resp.blob());
-  } catch (e) { alert(e.message); }
+  } catch (e) { await jgAlert(e.message, 'Background Remover'); }
   btn.disabled = false; btn.innerHTML = '<i class="fas fa-eraser"></i> Remove Background';
 }
 async function generateImageAI() {
-  var promptTxt = document.getElementById('aiPrompt').value.trim(); if (!promptTxt) { alert('Enter an image prompt.'); return; }
+  var promptTxt = document.getElementById('aiPrompt').value.trim(); if (!promptTxt) { await jgAlert('Enter an image prompt first.'); return; }
   var btn = document.getElementById('generateAiBtn'); btn.disabled = true; btn.textContent = 'Generating...';
   try {
     var hf = localStorage.getItem('jg_hf_token') || '', url = '';
@@ -2731,7 +2882,7 @@ async function generateImageAI() {
       state.objects.push(obj); selectObject(obj); updateLayersList(); render(); saveHistory();
     };
     im.src = url;
-  } catch (e) { alert('AI Error: ' + e.message); }
+  } catch (e) { await jgAlert('AI Error: ' + e.message, 'AI Image Generator'); }
   btn.disabled = false; btn.innerHTML = '<i class="fas fa-paint-brush"></i> Generate AI Image';
 }
 function addText(content, size, is3D) {
